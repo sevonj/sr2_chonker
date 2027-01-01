@@ -13,9 +13,9 @@ use std::path::PathBuf;
 use godot::classes::{
     control::{LayoutPreset, MouseFilter, SizeFlags},
     file_dialog::{Access, FileMode},
-    Control, FileDialog, HBoxContainer, InputEvent, InputEventKey, Label, MarginContainer,
-    MenuButton, Node, PanelContainer, PhysicsRayQueryParameters3D, PopupMenu, Shortcut, StyleBox,
-    SubViewport, SubViewportContainer, VBoxContainer,
+    ConfirmationDialog, Control, FileDialog, HBoxContainer, InputEvent, InputEventKey, Label,
+    MarginContainer, MenuButton, Node, PanelContainer, PhysicsRayQueryParameters3D, PopupMenu,
+    Shortcut, StyleBox, SubViewport, SubViewportContainer, VBoxContainer,
 };
 use godot::global::Key;
 
@@ -37,14 +37,24 @@ enum SelectionTarget {
     Light(usize),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DocumentAction {
+    Close,
+    Open(String),
+    Quit,
+    Reload,
+}
+
 const FILE_OPEN_ID: i32 = 0;
 const FILE_SAVE_AS_ID: i32 = 1;
 const FILE_CLOSE_ID: i32 = 2;
 const FILE_QUIT_ID: i32 = 3;
+const FILE_DISCARD_ID: i32 = 4;
 const OPEN_ITEM_INDEX: i32 = 0;
 const SAVE_AS_ITEM_INDEX: i32 = 1;
 const CLOSE_ITEM_INDEX: i32 = 2;
 const QUIT_ITEM_INDEX: i32 = 3;
+const DISCARD_ITEM_INDEX: i32 = 4;
 const VIEWPORT_ADD_LIGHT_ID: i32 = 0;
 
 fn file_shortcut(key: Key, shift: bool) -> Gd<Shortcut> {
@@ -82,6 +92,8 @@ pub struct ChonkerEditor {
     add_light_menu: Gd<MenuButton>,
     open_dialog: Gd<FileDialog>,
     save_dialog: Gd<FileDialog>,
+    unsaved_dialog: Gd<ConfirmationDialog>,
+    pending_action: Option<DocumentAction>,
     viewport_context_menu: Gd<PopupMenu>,
     ui_browser: Gd<UiBrowser>,
     object_browser: Option<Gd<ObjectBrowser>>,
@@ -119,6 +131,8 @@ impl INode for ChonkerEditor {
             add_light_menu: MenuButton::new_alloc(),
             open_dialog: FileDialog::new_alloc(),
             save_dialog: FileDialog::new_alloc(),
+            unsaved_dialog: ConfirmationDialog::new_alloc(),
+            pending_action: None,
             viewport_context_menu: PopupMenu::new_alloc(),
             ui_browser: UiBrowser::new_alloc(),
             object_browser: None,
@@ -171,11 +185,11 @@ impl INode for ChonkerEditor {
             return;
         }
         if ctrl_pressed && !shift_pressed && (keycode == Key::W || physical_keycode == Key::W) {
-            self.unload_chunk();
+            self.request_close();
             return;
         }
         if ctrl_pressed && !shift_pressed && (keycode == Key::Q || physical_keycode == Key::Q) {
-            self.quit_application();
+            self.request_quit();
             return;
         }
         if ctrl_pressed && !shift_pressed && (keycode == Key::C || physical_keycode == Key::C) {
@@ -246,9 +260,7 @@ impl ChonkerEditor {
             godot_warn!("Expected exactly one file, got {}", files.len());
             return;
         }
-        if let Err(e) = self.load_chunk(files[0].to_string()) {
-            godot_error!("{e}");
-        }
+        self.request_open(files[0].to_string());
     }
 
     #[func]
@@ -256,24 +268,82 @@ impl ChonkerEditor {
         match id {
             FILE_OPEN_ID => self.show_open_dialog(),
             FILE_SAVE_AS_ID => self.show_save_dialog(),
-            FILE_CLOSE_ID => self.unload_chunk(),
-            FILE_QUIT_ID => self.quit_application(),
+            FILE_CLOSE_ID => self.request_close(),
+            FILE_QUIT_ID => self.request_quit(),
+            FILE_DISCARD_ID => self.request_reload(),
             _ => {}
         }
     }
 
     #[func]
     fn on_open_file_selected(&mut self, path: GString) {
-        if let Err(error) = self.load_chunk(path.to_string()) {
-            godot_error!("{error}");
-        }
+        self.request_open(path.to_string());
     }
 
     #[func]
     fn on_save_file_selected(&mut self, path: GString) {
         if let Err(error) = self.save_chunk(path.to_string()) {
             godot_error!("{error}");
+            return;
         }
+        if let Some(action) = self.pending_action.take() {
+            self.perform_action(action);
+        }
+    }
+
+    #[func]
+    fn on_unsaved_save(&mut self) {
+        self.unsaved_dialog.clone().hide();
+        self.show_save_dialog();
+    }
+
+    #[func]
+    fn on_unsaved_cancel(&mut self) {
+        self.pending_action = None;
+        self.unsaved_dialog.clone().hide();
+    }
+
+    #[func]
+    fn on_unsaved_custom_action(&mut self, _action: StringName) {
+        self.on_unsaved_discard();
+    }
+
+    #[func]
+    fn on_unsaved_discard(&mut self) {
+        self.unsaved_dialog.clone().hide();
+        if let Some(action) = self.pending_action.take() {
+            self.perform_action(action);
+        }
+    }
+
+    #[func]
+    fn on_save_dialog_canceled(&mut self) {
+        self.pending_action = None;
+    }
+
+    #[func]
+    fn request_close(&mut self) {
+        self.request_action(DocumentAction::Close);
+    }
+
+    #[func]
+    fn request_reload(&mut self) {
+        self.request_action(DocumentAction::Reload);
+    }
+
+    #[func]
+    fn request_quit(&mut self) {
+        self.request_action(DocumentAction::Quit);
+    }
+
+    #[func]
+    fn is_dirty(&self) -> bool {
+        self.chunk_is_dirty()
+    }
+
+    #[func]
+    fn on_chunk_changed(&mut self) {
+        self.update_file_menu();
     }
 
     #[func]
@@ -1017,6 +1087,10 @@ impl ChonkerEditor {
         popup.set_item_shortcut(CLOSE_ITEM_INDEX, &file_shortcut(Key::W, false));
         popup.add_item_ex("Quit").id(FILE_QUIT_ID).done();
         popup.set_item_shortcut(QUIT_ITEM_INDEX, &file_shortcut(Key::Q, false));
+        popup
+            .add_item_ex("Discard changes and reload")
+            .id(FILE_DISCARD_ID)
+            .done();
         popup.connect(
             "id_pressed",
             &Callable::from_object_method(&self.to_gd(), "on_file_menu_id_pressed"),
@@ -1116,7 +1190,36 @@ impl ChonkerEditor {
             "file_selected",
             &Callable::from_object_method(&self.to_gd(), "on_save_file_selected"),
         );
+        save_dialog.connect(
+            "canceled",
+            &Callable::from_object_method(&self.to_gd(), "on_save_dialog_canceled"),
+        );
         self.base_mut().add_child(&save_dialog);
+
+        let mut unsaved_dialog = self.unsaved_dialog.clone();
+        unsaved_dialog.set_name("unsaved_changes_dialog");
+        unsaved_dialog.set_title("Unsaved changes");
+        unsaved_dialog.set_text("The current chunk has unsaved changes.");
+        unsaved_dialog.set_ok_button_text("Save As...");
+        unsaved_dialog.set_cancel_button_text("Cancel");
+        unsaved_dialog.set_hide_on_ok(false);
+        let _ = unsaved_dialog
+            .add_button_ex("Discard")
+            .action("discard")
+            .done();
+        unsaved_dialog.connect(
+            "confirmed",
+            &Callable::from_object_method(&self.to_gd(), "on_unsaved_save"),
+        );
+        unsaved_dialog.connect(
+            "canceled",
+            &Callable::from_object_method(&self.to_gd(), "on_unsaved_cancel"),
+        );
+        unsaved_dialog.connect(
+            "custom_action",
+            &Callable::from_object_method(&self.to_gd(), "on_unsaved_custom_action"),
+        );
+        self.base_mut().add_child(&unsaved_dialog);
     }
 
     fn setup_viewport_ui(&mut self) {
@@ -1173,6 +1276,7 @@ impl ChonkerEditor {
         };
         popup.set_item_disabled(SAVE_AS_ITEM_INDEX, self.edited_chunk.is_none());
         popup.set_item_disabled(CLOSE_ITEM_INDEX, self.edited_chunk.is_none());
+        popup.set_item_disabled(DISCARD_ITEM_INDEX, self.edited_chunk.is_none());
 
         let add_menu = self.add_light_menu.clone();
         if let Some(mut popup) = add_menu.get_popup() {
@@ -1180,10 +1284,44 @@ impl ChonkerEditor {
         }
     }
 
-    fn quit_application(&self) {
+    fn quit_application_now(&self) {
         if let Some(mut tree) = self.base().get_tree_or_null() {
             tree.quit();
         }
+    }
+
+    fn chunk_is_dirty(&self) -> bool {
+        self.edited_chunk
+            .as_ref()
+            .is_some_and(|chunk| chunk.bind().is_dirty())
+    }
+
+    fn request_action(&mut self, action: DocumentAction) {
+        if self.edited_chunk.is_none() || !self.chunk_is_dirty() {
+            self.perform_action(action);
+            return;
+        }
+        self.pending_action = Some(action);
+        self.show_unsaved_dialog();
+    }
+
+    fn perform_action(&mut self, action: DocumentAction) {
+        self.pending_action = None;
+        match action {
+            DocumentAction::Close => self.unload_chunk(),
+            DocumentAction::Open(path) => self.open_chunk(path),
+            DocumentAction::Quit => self.quit_application_now(),
+            DocumentAction::Reload => {
+                let Some(path) = self.edited_chunk_path.clone() else {
+                    return;
+                };
+                self.open_chunk(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    fn show_unsaved_dialog(&mut self) {
+        self.unsaved_dialog.clone().popup_centered();
     }
 
     fn show_open_dialog(&mut self) {
@@ -1211,20 +1349,21 @@ impl ChonkerEditor {
     }
 
     fn save_chunk(&mut self, filepath: String) -> Result<(), v_types::VolitionError> {
-        let Some(chunk) = self.edited_chunk.clone() else {
+        let Some(mut chunk) = self.edited_chunk.clone() else {
             return Err(v_types::VolitionError::UnexpectedValue {
                 desc: "No chunk is open",
                 got: 0,
             });
         };
         let path = PathBuf::from(filepath);
-        chunk.bind().save(path.clone())?;
-        self.edited_chunk_path = Some(path);
+        chunk.bind_mut().save(path)?;
+        self.edited_chunk_path = Some(chunk.bind().source_path().to_path_buf());
         self.update_file_menu();
         Ok(())
     }
 
     fn unload_chunk(&mut self) {
+        self.pending_action = None;
         let mut context_menu = self.viewport_context_menu.clone();
         context_menu.hide();
         self.scn_gizmo.bind_mut().cancel_drag();
@@ -1250,8 +1389,23 @@ impl ChonkerEditor {
         self.update_file_menu();
     }
 
+    fn request_open(&mut self, filepath: String) {
+        self.request_action(DocumentAction::Open(filepath));
+    }
+
+    fn open_chunk(&mut self, filepath: String) {
+        if let Err(error) = self.load_chunk(filepath) {
+            godot_error!("{error}");
+        }
+    }
+
     fn load_chunk(&mut self, filepath: String) -> Result<(), v_types::VolitionError> {
-        let chunk = Chunk::new(&filepath)?;
+        let mut chunk = Chunk::new(&filepath)?;
+        let source_path = chunk.bind().source_path().to_path_buf();
+        chunk.connect(
+            "document_changed",
+            &Callable::from_object_method(&self.to_gd(), "on_chunk_changed"),
+        );
         self.unload_chunk();
 
         self.viewport.add_child(&chunk);
@@ -1281,7 +1435,7 @@ impl ChonkerEditor {
         }
         let center = chunk.bind().bounds_center();
         self.edited_chunk = Some(chunk);
-        self.edited_chunk_path = Some(PathBuf::from(&filepath));
+        self.edited_chunk_path = Some(source_path);
 
         self.scn_camera.set_global_position(center);
         self.update_file_menu();

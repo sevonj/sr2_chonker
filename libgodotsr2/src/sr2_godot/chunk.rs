@@ -18,6 +18,7 @@ use v_types::{ChunkMeshBuffer, LightBlock, MeshBufferType, VolitionError};
 
 use crate::editor::RenderLayer;
 
+use super::chunk_save::{data_for_save, write_chunk_set};
 use super::{
     aabb::build_bbox_mesh, godot_vec_to_sr2, object::parse_objects, sr2_vec_to_godot,
     transform_light_data_to_parent, Sr2Light, Sr2LightData, Sr2Mesh, Sr2MeshInstance, Sr2Object,
@@ -77,6 +78,8 @@ fn object_placement<'a>(
 pub struct Chunk {
     pub data: v_types::Chunk,
     source_path: PathBuf,
+    dirty: bool,
+    geometry_dirty: bool,
     pub geometry: v_types::ChunkGeometry,
     light_block: Option<LightBlock>,
 
@@ -136,9 +139,17 @@ impl Chunk {
     #[signal]
     fn lights_changed();
 
+    #[signal]
+    fn document_changed();
+
     #[func]
     fn emit_lights_changed(&mut self) {
         self.base_mut().emit_signal("lights_changed", &[]);
+    }
+
+    #[func]
+    fn emit_document_changed(&mut self) {
+        self.base_mut().emit_signal("document_changed", &[]);
     }
 }
 
@@ -186,6 +197,8 @@ impl Chunk {
         let this = Gd::from_init_fn(|base| Self {
             data,
             source_path: cpu_path,
+            dirty: false,
+            geometry_dirty: false,
             geometry,
             light_block,
 
@@ -205,33 +218,44 @@ impl Chunk {
         Ok(this)
     }
 
-    /// Writes the edited chunk and copies any existing companion files to the
-    /// output basename so the saved chunk can be loaded with its GPU data.
-    pub fn save<P: Into<PathBuf>>(&self, filepath: P) -> Result<(), VolitionError> {
+    /// Writes the edited chunk and mirrors the current companion set to the
+    /// output basename. The source path advances only after a complete save.
+    pub fn save<P: Into<PathBuf>>(&mut self, filepath: P) -> Result<(), VolitionError> {
         let output = filepath.into();
-        if output.extension().and_then(|extension| extension.to_str()) != Some("chunk_pc") {
-            return Err(VolitionError::UnexpectedValue {
-                desc: "Chunk output must use the .chunk_pc extension",
-                got: 0,
-            });
-        }
+        let source_companions = companion_paths(&self.source_path);
+        let target_companions = companion_paths(&output);
+        let data = data_for_save(&self.data, &self.geometry, self.geometry_dirty);
+        write_chunk_set(&data, &output, &source_companions, &target_companions)?;
 
-        std::fs::write(&output, self.data.to_bytes())?;
-
-        for (extension, source) in ["g_chunk_pc", "peg_pc", "g_peg_pc"]
-            .into_iter()
-            .zip(companion_paths(&self.source_path))
-        {
-            if !source.exists() {
-                continue;
-            }
-            let target = output.with_extension(extension);
-            if source != target {
-                std::fs::copy(source, target)?;
-            }
-        }
-
+        self.data = data;
+        self.source_path = output;
+        self.dirty = false;
+        self.geometry_dirty = false;
+        self.base_mut().call_deferred("emit_document_changed", &[]);
         Ok(())
+    }
+
+    pub fn source_path(&self) -> &Path {
+        &self.source_path
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty || self.geometry_dirty
+    }
+
+    /// Marks parsed geometry for serialization on the next save. Light-only
+    /// saves continue to preserve the original `static_geom` bytes.
+    pub fn mark_geometry_dirty(&mut self) {
+        self.geometry_dirty = true;
+        self.mark_dirty();
+    }
+
+    fn mark_dirty(&mut self) {
+        if self.dirty {
+            return;
+        }
+        self.dirty = true;
+        self.base_mut().call_deferred("emit_document_changed", &[]);
     }
 
     pub fn bounds_center(&self) -> Vector3 {
@@ -265,6 +289,7 @@ impl Chunk {
         self.light_block = Some(new_block);
         self.lights.push(light.clone());
         self.place_light(light, position);
+        self.mark_dirty();
         self.base_mut().call_deferred("emit_lights_changed", &[]);
         Some(index)
     }
@@ -313,6 +338,7 @@ impl Chunk {
 
         self.data.lights = Some(bytes);
         self.light_block = Some(new_block);
+        self.mark_dirty();
         self.base_mut().call_deferred("emit_lights_changed", &[]);
         true
     }
@@ -400,6 +426,7 @@ impl Chunk {
         light.bind_mut().apply_data(&updated);
         self.place_light(light, position);
 
+        self.mark_dirty();
         if browser_changed {
             self.base_mut().call_deferred("emit_lights_changed", &[]);
         }

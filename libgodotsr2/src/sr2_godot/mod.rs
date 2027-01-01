@@ -12,6 +12,7 @@
 
 mod aabb;
 mod chunk;
+mod chunk_save;
 mod light;
 mod mesh;
 mod object;
