@@ -543,6 +543,8 @@ fn load_gpu_buffers(path: &Path, buffers: &mut [ChunkMeshBuffer]) -> Result<(), 
             continue;
         }
 
+        // GPU banks are file-aligned, while vertex_data packs their bytes
+        // without the alignment padding.
         let mut vertex_data = Vec::new();
         for header in &buffer.vertex_headers {
             seek_align(&mut reader, 16)?;
@@ -689,6 +691,51 @@ mod tests {
     }
 
     #[test]
+    fn gpu_vertex_banks_are_aligned_and_packed() {
+        let path = fixture("project/tests/fixtures/synthetic_chunk.chunk_pc");
+        let geometry = read_geometry(&path);
+        let mut buffer = geometry.mesh_buffers[0].clone();
+        let mut first_header = buffer.vertex_headers[0].clone();
+        first_header.num_vertices = 1;
+        let mut second_header = first_header.clone();
+        second_header.num_vertices = 1;
+        buffer.vertex_headers = vec![first_header, second_header];
+        buffer.header.num_vertex_buffers = 2;
+        buffer.header.num_indices = 1;
+
+        let first_position = Vector {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+        };
+        let second_position = Vector {
+            x: 4.0,
+            y: 5.0,
+            z: 6.0,
+        };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&first_position.to_bytes());
+        bytes.resize(16, 0);
+        bytes.extend_from_slice(&second_position.to_bytes());
+        bytes.resize(32, 0);
+        bytes.extend_from_slice(&0_u16.to_le_bytes());
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "godotsr2-gpu-vertex-buffers-{}.g_chunk_pc",
+            std::process::id()
+        ));
+        std::fs::write(&temp_path, bytes).unwrap();
+        let mut buffers = vec![buffer];
+        let result = load_gpu_buffers(&temp_path, &mut buffers);
+        let _ = std::fs::remove_file(&temp_path);
+        result.unwrap();
+
+        let expected = [first_position.to_bytes(), second_position.to_bytes()].concat();
+        assert_eq!(buffers[0].vertex_data, expected);
+        assert_eq!(buffers[0].indices, vec![0]);
+    }
+
+    #[test]
     fn invalid_surface_index_is_rejected() {
         let path = fixture("project/tests/fixtures/synthetic_chunk.chunk_pc");
         let mut geometry = read_geometry(&path);
@@ -710,7 +757,7 @@ mod tests {
             .find(|surface| surface.num_indices > 0)
             .unwrap()
             .start_index as usize;
-        geometry.mesh_buffers[buffer_index].indices[bad_index] = u16::MAX;
+        geometry.mesh_buffers[buffer_index].indices[bad_index] = u16::MAX - 1;
 
         let error = validate_mesh_buffers(&geometry).unwrap_err();
         assert!(error.to_string().contains("invalid vertex/index data"));

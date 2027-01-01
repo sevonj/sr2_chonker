@@ -265,6 +265,8 @@ func test_parent_tools() -> void:
 	check(object_mesh != null, "parent-tools object mesh is missing")
 	if object_mesh == null:
 		return
+	var primary_mesh = object_mesh.get_node_or_null("submeshinst_a") as MeshInstance3D
+	check(primary_mesh != null and primary_mesh.get_layer_mask() == 1, "primary object geometry is not on the Geometry layer")
 
 	inspect_light_at(0)
 	await frames(3)
@@ -324,9 +326,6 @@ func test_parent_tools() -> void:
 	if rig == null or camera == null:
 		return
 	rig.set_process(false)
-	# This synthetic object uses the Unknown render layer. Include all layers
-	# so the normal visibility predicate does not reject the test target.
-	camera.set_cull_mask(0xFFFFFFFF)
 	var origin = object_mesh.global_position
 	var pick_point = origin + Vector3(-0.25, 0.25, 0.0)
 	camera.global_position = pick_point + Vector3(0.0, 0.0, 10.0)

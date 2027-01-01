@@ -77,17 +77,18 @@ impl Sr2MeshInstance {
         let submeshinst_a = mesh.submesh_a.as_ref().map(|sub| {
             let mut inst = MeshInstance3D::new_alloc();
             inst.set_mesh(sub);
-            if mesh.submesh_b.is_some() {
-                inst.set_layer_mask(RenderLayer::Unknown.mask());
-            } else {
-                inst.set_layer_mask(RenderLayer::Common.mask());
-            }
+            inst.set_layer_mask(RenderLayer::Common.mask());
             inst
         });
+        let shadow_layer = if mesh.submesh_a.is_some() {
+            RenderLayer::Unknown
+        } else {
+            RenderLayer::Common
+        };
         let submeshinst_b = mesh.submesh_b.as_ref().map(|sub| {
             let mut inst = MeshInstance3D::new_alloc();
             inst.set_mesh(sub);
-            inst.set_layer_mask(RenderLayer::Unknown.mask());
+            inst.set_layer_mask(shadow_layer.mask());
             inst
         });
 
@@ -259,23 +260,14 @@ impl Sr2Mesh {
             });
         }
 
-        let mat_b: Gd<Material> = load("res://assets/materials/mat_debug_yellow.tres");
+        let mat_a: Gd<Material> = load("res://assets/materials/mat_wireframe_opaque.tres");
         let mat_selected: Gd<Material> = load("res://assets/materials/mat_selected_overlay.tres");
         let mat_hover: Gd<Material> = load("res://assets/materials/mat_hover_overlay.tres");
 
-        let submesh_a = ordinary.map(|(surfaces, buffer)| {
-            if mesh.shadow_mesh_surfaces.is_none() {
-                let mat_a: Gd<Material> = load("res://assets/materials/mat_wireframe_opaque.tres");
-                build_submesh(surfaces, buffer, &mat_a)
-            } else {
-                let mat_a_alt: Gd<Material> = load("res://assets/materials/mat_debug_pink.tres");
-                build_pointcloud(surfaces, buffer, &mat_a_alt)
-            }
-        });
+        let submesh_a = ordinary.map(|(surfaces, buffer)| build_submesh(surfaces, buffer, &mat_a));
+        let submesh_b = shadow.map(|(surfaces, buffer)| build_submesh(surfaces, buffer, &mat_a));
 
-        let submesh_b = shadow.map(|(surfaces, buffer)| build_pointcloud(surfaces, buffer, &mat_b));
-
-        let pick_shape = match ordinary {
+        let pick_shape = match ordinary.or(shadow) {
             Some((surfaces, buffer)) => {
                 let faces = build_collision_faces(surfaces, buffer);
                 if faces.is_empty() || faces.len() % 3 != 0 {
@@ -328,19 +320,27 @@ fn vertex_position(buffer: &ChunkMeshBuffer, vbuf: usize, vertex: usize) -> Opti
     Vector::from_bytes(data.get(offset..)?).ok()
 }
 
+fn is_restart_index(buffer: &ChunkMeshBuffer, index: usize) -> bool {
+    buffer.indices.get(index) == Some(&u16::MAX)
+}
+
 fn indexed_vertex_position(
     buffer: &ChunkMeshBuffer,
     surface: &Surface,
     index: usize,
 ) -> Option<Vector> {
     let index = buffer.indices.get(index).copied()?;
+    if index == u16::MAX {
+        return None;
+    }
     let vertex = usize::try_from(surface.start_vertex)
         .ok()?
         .checked_add(index as usize)?;
     vertex_position(buffer, surface.vbuf as usize, vertex)
 }
 
-/// Returns whether every index in a surface resolves to a readable vertex.
+/// Returns whether every index in a surface resolves to a readable vertex or
+/// is a triangle-strip restart marker.
 pub(crate) fn surface_is_valid(buffer: &ChunkMeshBuffer, surface: &Surface) -> bool {
     let start = surface.start_index as usize;
     let count = surface.num_indices as usize;
@@ -350,50 +350,94 @@ pub(crate) fn surface_is_valid(buffer: &ChunkMeshBuffer, surface: &Surface) -> b
     let Some(end) = start.checked_add(count) else {
         return false;
     };
-    (start..end).all(|index| indexed_vertex_position(buffer, surface, index).is_some())
+    (start..end).all(|index| {
+        is_restart_index(buffer, index) || indexed_vertex_position(buffer, surface, index).is_some()
+    })
 }
 
-fn add_indexed_vertex(
-    st: &mut Gd<SurfaceTool>,
+fn strip_triangle_indices(start: usize, count: usize, triangle: usize) -> Option<[usize; 3]> {
+    let end = start.checked_add(count)?;
+    let a = start.checked_add(triangle)?;
+    let b = a.checked_add(1)?;
+    let c = a.checked_add(2)?;
+    if c >= end {
+        return None;
+    }
+    // The SR2-to-Godot position conversion mirrors an axis, so reverse the
+    // strip winding when emitting Godot triangles.
+    Some(if triangle % 2 == 0 {
+        [a, c, b]
+    } else {
+        [a, b, c]
+    })
+}
+
+fn for_each_strip_triangle(
     buffer: &ChunkMeshBuffer,
     surface: &Surface,
-    index: usize,
-) -> bool {
-    let Some(position) = indexed_vertex_position(buffer, surface, index) else {
-        return false;
-    };
-    st.add_vertex(sr2_vec_to_godot(&position));
-    true
+    start: usize,
+    count: usize,
+    callback: &mut impl FnMut([Vector; 3]),
+) {
+    for triangle in 0..count.saturating_sub(2) {
+        let Some([ia, ib, ic]) = strip_triangle_indices(start, count, triangle) else {
+            continue;
+        };
+        let (Some(a), Some(b), Some(c)) = (
+            indexed_vertex_position(buffer, surface, ia),
+            indexed_vertex_position(buffer, surface, ib),
+            indexed_vertex_position(buffer, surface, ic),
+        ) else {
+            continue;
+        };
+        if a == b || b == c || a == c {
+            continue;
+        }
+        callback([a, b, c]);
+    }
 }
 
-fn build_collision_faces(surfaces: &[Surface], buffer: &ChunkMeshBuffer) -> PackedVector3Array {
-    let mut faces = PackedVector3Array::new();
-
+fn for_each_triangle(
+    surfaces: &[Surface],
+    buffer: &ChunkMeshBuffer,
+    mut callback: impl FnMut([Vector; 3]),
+) {
     for surface in surfaces {
         let start = surface.start_index as usize;
         let count = surface.num_indices as usize;
         let Some(end) = start.checked_add(count) else {
             continue;
         };
-        if count < 3 {
-            continue;
+        let mut strip_start = start;
+        for index in start..end {
+            if is_restart_index(buffer, index) {
+                for_each_strip_triangle(
+                    buffer,
+                    surface,
+                    strip_start,
+                    index - strip_start,
+                    &mut callback,
+                );
+                strip_start = index + 1;
+            }
         }
-
-        // Expand tristrip
-        for index in start..end - 2 {
-            let (Some(a), Some(b), Some(c)) = (
-                indexed_vertex_position(buffer, surface, index),
-                indexed_vertex_position(buffer, surface, index + 1),
-                indexed_vertex_position(buffer, surface, index + 2),
-            ) else {
-                continue;
-            };
-            faces.push(sr2_vec_to_godot(&a));
-            faces.push(sr2_vec_to_godot(&b));
-            faces.push(sr2_vec_to_godot(&c));
-        }
+        for_each_strip_triangle(
+            buffer,
+            surface,
+            strip_start,
+            end - strip_start,
+            &mut callback,
+        );
     }
+}
 
+fn build_collision_faces(surfaces: &[Surface], buffer: &ChunkMeshBuffer) -> PackedVector3Array {
+    let mut faces = PackedVector3Array::new();
+    for_each_triangle(surfaces, buffer, |positions| {
+        for position in positions {
+            faces.push(sr2_vec_to_godot(&position));
+        }
+    });
     faces
 }
 
@@ -402,27 +446,18 @@ fn build_submesh(
     buffer: &ChunkMeshBuffer,
     mat: &Gd<Material>,
 ) -> Gd<ArrayMesh> {
-    let mut st = SurfaceTool::new_gd();
-    st.begin(PrimitiveType::TRIANGLES);
-
     let mut mesh = ArrayMesh::new_gd();
 
     for surface in surfaces {
-        let start = surface.start_index as usize;
-        let count = surface.num_indices as usize;
-        let Some(end) = start.checked_add(count) else {
-            continue;
-        };
-        if count < 2 {
-            continue;
-        }
-
+        let mut st = SurfaceTool::new_gd();
+        st.begin(PrimitiveType::TRIANGLES);
         let mut added = false;
-        for index in start..end - 2 {
-            for offset in 0..3 {
-                added |= add_indexed_vertex(&mut st, buffer, surface, index + offset);
+        for_each_triangle(std::slice::from_ref(surface), buffer, |positions| {
+            for position in positions {
+                st.add_vertex(sr2_vec_to_godot(&position));
             }
-        }
+            added = true;
+        });
 
         if added {
             st.set_material(mat);
@@ -433,33 +468,84 @@ fn build_submesh(
     mesh
 }
 
-fn build_pointcloud(
-    surfaces: &[Surface],
-    buffer: &ChunkMeshBuffer,
-    mat: &Gd<Material>,
-) -> Gd<ArrayMesh> {
-    let mut st = SurfaceTool::new_gd();
-    st.begin(PrimitiveType::POINTS);
+#[cfg(test)]
+mod tests {
+    use super::{for_each_triangle, strip_triangle_indices, surface_is_valid};
+    use v_types::{ChunkMeshBuffer, IndexBuffer, MeshBufferType, Surface, Vector, VertexBuffer};
 
-    let mut mesh = ArrayMesh::new_gd();
+    #[test]
+    fn triangle_strip_expansion_handles_winding_restarts_and_degenerates() {
+        assert_eq!(strip_triangle_indices(5, 4, 0), Some([5, 7, 6]));
+        assert_eq!(strip_triangle_indices(5, 4, 1), Some([6, 7, 8]));
+        assert_eq!(strip_triangle_indices(5, 4, 2), None);
 
-    for surface in surfaces {
-        let start = surface.start_index as usize;
-        let count = surface.num_indices as usize;
-        let Some(end) = start.checked_add(count) else {
-            continue;
+        let positions = [
+            Vector {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            Vector {
+                x: 1.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            Vector {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+            },
+            Vector {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
+            },
+            Vector {
+                x: 1.0,
+                y: 1.0,
+                z: 1.0,
+            },
+        ];
+        let mut vertex_data = Vec::new();
+        for position in &positions {
+            vertex_data.extend_from_slice(&position.to_bytes());
+        }
+        let buffer = ChunkMeshBuffer {
+            header: IndexBuffer {
+                mesh_type: MeshBufferType::Cpu as i16,
+                num_vertex_buffers: 1,
+                num_indices: 9,
+                runtime_08: -1,
+                runtime_0c: -1,
+                runtime_10: 0,
+            },
+            vertex_headers: vec![VertexBuffer {
+                attributes: 0,
+                num_uv_channels: 0,
+                stride: 12,
+                num_vertices: positions.len() as u32,
+                ptr_render_data: -1,
+                unk_0c: 0,
+            }],
+            vertex_data,
+            indices: vec![0, 1, 2, 2, u16::MAX, 0, 1, 2, 3],
         };
+        let surface = Surface {
+            vbuf: 0,
+            start_index: 0,
+            start_vertex: 1,
+            num_indices: 9,
+            material: 0,
+        };
+        let mut triangles = Vec::new();
+        for_each_triangle(std::slice::from_ref(&surface), &buffer, |triangle| {
+            triangles.push(triangle);
+        });
 
-        let mut added = false;
-        for index in start..end {
-            added |= add_indexed_vertex(&mut st, buffer, surface, index);
-        }
-
-        if added {
-            st.set_material(mat);
-            mesh = st.commit_ex().existing(&mesh).done().unwrap();
-        }
+        assert!(surface_is_valid(&buffer, &surface));
+        assert_eq!(triangles.len(), 3);
+        assert_eq!(triangles[0], [positions[1], positions[3], positions[2]]);
+        assert_eq!(triangles[1], [positions[1], positions[3], positions[2]]);
+        assert_eq!(triangles[2], [positions[2], positions[3], positions[4]]);
     }
-
-    mesh
 }
