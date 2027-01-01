@@ -29,13 +29,25 @@ func chunk_count() -> int:
 	collect_class(editor, "Chunk", chunks)
 	return chunks.size()
 
+func inspect_light_at(index: int) -> void:
+	var browsers: Array = []
+	collect_class(editor, "LightBrowser", browsers)
+	if browsers.is_empty() or index < 0 or index >= browsers[0].get_child_count():
+		check(false, "light browser row out of range: " + str(index))
+		return
+	var button = browsers[0].get_child(index) as Button
+	if button == null:
+		check(false, "light browser row is not a button: " + str(index))
+		return
+	button.emit_signal("pressed")
+
 func current_inspector() -> Node:
 	var result: Array = []
 	collect_class(editor, "LightInspector", result)
 	return result[-1] if not result.is_empty() else null
 
 func reopen(index: int) -> Node:
-	editor.inspect_light(index)
+	inspect_light_at(index)
 	await frames(3)
 	return current_inspector()
 

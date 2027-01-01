@@ -18,9 +18,9 @@ use v_types::{
     VolitionError,
 };
 
-use crate::editor::RenderLayer;
+use super::RenderLayer;
 
-use super::{sr2_vec_to_godot, sr2_xform_to_godot};
+use super::{selectable_visibility, sr2_vec_to_godot, sr2_xform_to_godot};
 
 pub const OBJECT_PICK_COLLISION_LAYER: u32 = 1 << 20;
 
@@ -36,10 +36,10 @@ pub(crate) fn buffer_for_header<'a>(
 #[derive(Debug, GodotClass)]
 #[class(no_init, base=Node3D)]
 pub struct Sr2MeshInstance {
-    pub data: ChunkPlacement,
+    data: ChunkPlacement,
 
-    pub submeshinst_a: Option<Gd<MeshInstance3D>>,
-    pub submeshinst_b: Option<Gd<MeshInstance3D>>,
+    submeshinst_a: Option<Gd<MeshInstance3D>>,
+    submeshinst_b: Option<Gd<MeshInstance3D>>,
 
     pick_shape: Option<Gd<ConcavePolygonShape3D>>,
     selected_material: Option<Gd<Material>>,
@@ -104,6 +104,22 @@ impl Sr2MeshInstance {
         }))
     }
 
+    pub fn is_selectable_visible(&self, camera_mask: u32) -> bool {
+        if !self.base().is_visible_in_tree() {
+            return false;
+        }
+        [self.submeshinst_a.clone(), self.submeshinst_b.clone()]
+            .into_iter()
+            .flatten()
+            .any(|instance| {
+                selectable_visibility(
+                    instance.is_visible_in_tree(),
+                    instance.get_layer_mask(),
+                    camera_mask,
+                )
+            })
+    }
+
     pub fn set_selected(&mut self, selected: bool) {
         self.selected = selected;
         self.update_overlay();
@@ -164,9 +180,9 @@ impl Sr2MeshInstance {
 
 #[derive(Debug)]
 pub struct Sr2Mesh {
-    pub submesh_a: Option<Gd<ArrayMesh>>,
-    pub submesh_b: Option<Gd<ArrayMesh>>,
-    pub pick_shape: Option<Gd<ConcavePolygonShape3D>>,
+    submesh_a: Option<Gd<ArrayMesh>>,
+    submesh_b: Option<Gd<ArrayMesh>>,
+    pick_shape: Option<Gd<ConcavePolygonShape3D>>,
     selected_material: Gd<Material>,
     hover_material: Gd<Material>,
 }

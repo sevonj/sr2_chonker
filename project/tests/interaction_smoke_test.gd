@@ -29,6 +29,18 @@ func first_of_class(node: Node, type_name: String) -> Node:
 	collect_class(node, type_name, result)
 	return result[0] if not result.is_empty() else null
 
+func inspect_light_at(index: int) -> void:
+	var browsers: Array = []
+	collect_class(editor, "LightBrowser", browsers)
+	if browsers.is_empty() or index < 0 or index >= browsers[0].get_child_count():
+		check(false, "light browser row out of range: " + str(index))
+		return
+	var button = browsers[0].get_child(index) as Button
+	if button == null:
+		check(false, "light browser row is not a button: " + str(index))
+		return
+	button.emit_signal("pressed")
+
 func current_inspector(type_name: String) -> Node:
 	return first_of_class(editor, type_name)
 
@@ -122,7 +134,7 @@ func test_selection_and_inspector() -> void:
 	check(materials.size() == 1, "material browser is missing")
 	check(materials.size() == 1 and materials[0].get_child_count() == 1, "synthetic material row is missing")
 
-	editor.inspect_light(0)
+	inspect_light_at(0)
 	await frames(3)
 	var light_inspector = current_inspector("LightInspector")
 	check(light_inspector != null, "light inspector was not created")
@@ -149,7 +161,7 @@ func test_selection_and_inspector() -> void:
 	check(browser_button("ObjectBrowser", 0) != null and browser_button("ObjectBrowser", 0).button_pressed, "object browser row was not selected")
 	check(browser_button("MaterialBrowser", 0) != null and not browser_button("MaterialBrowser", 0).button_pressed, "material browser row stayed selected with an object")
 
-	editor.inspect_light(1)
+	inspect_light_at(1)
 	await frames(3)
 	check(current_inspector("LightInspector") != null, "light inspector was not restored")
 	check(browser_button("LightBrowser", 1) != null and browser_button("LightBrowser", 1).button_pressed, "second light browser row was not selected")
@@ -166,10 +178,10 @@ func test_gizmo_cancel_on_inspector_edit() -> void:
 	if lights.size() < 2 or gizmo == null or rig == null or camera == null:
 		return
 
-	editor.inspect_light(1)
+	inspect_light_at(1)
 	await frames(3)
 	editor.copy_light_params()
-	editor.inspect_light(0)
+	inspect_light_at(0)
 	await frames(4)
 	await physics_frame
 	var light = lights[0]

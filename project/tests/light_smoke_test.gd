@@ -25,13 +25,25 @@ func collect_class(node: Node, type_name: String, result: Array) -> void:
 	for child in node.get_children():
 		collect_class(child, type_name, result)
 
+func inspect_light_at(index: int) -> void:
+	var browsers: Array = []
+	collect_class(editor, "LightBrowser", browsers)
+	if browsers.is_empty() or index < 0 or index >= browsers[0].get_child_count():
+		check(false, "light browser row out of range: " + str(index))
+		return
+	var button = browsers[0].get_child(index) as Button
+	if button == null:
+		check(false, "light browser row is not a button: " + str(index))
+		return
+	button.emit_signal("pressed")
+
 func current_inspector() -> Node:
 	var result: Array = []
 	collect_class(editor, "LightInspector", result)
 	return result[-1] if not result.is_empty() else null
 
 func reopen(index: int) -> Node:
-	editor.inspect_light(index)
+	inspect_light_at(index)
 	await frames(3)
 	return current_inspector()
 
@@ -85,7 +97,80 @@ func check_copied(source: Dictionary, before: Dictionary, after: Dictionary, lab
 	for index in range(mini(3, mini(after.spins.size(), before.spins.size()))):
 		check(abs(after.spins[index] - before.spins[index]) < 0.001, label + ": target position changed at " + str(index))
 	for index in range(3, mini(source.spins.size(), after.spins.size())):
+		# Rotation and spotlight direction are parent-relative. The dedicated
+		# parent-aware test checks their converted values explicitly.
+		if index in [3, 4, 5, 12, 13, 14]:
+			continue
 		check(abs(source.spins[index] - after.spins[index]) < 0.01, label + ": numeric parameter differs at " + str(index))
+
+func test_parent_aware_paste() -> void:
+	var source := await reopen(0)
+	check(source != null, "parent-aware source inspector is missing")
+	if source == null:
+		return
+	source.set_parent(0)
+	await frames(3)
+	source = await reopen(0)
+	source.set_number(0.0, 13)
+	source.set_number(0.0, 14)
+	source.set_number(0.0, 15)
+	source.set_number(-1.0, 7)
+	source.set_number(0.0, 8)
+	source.set_number(0.0, 9)
+	await frames(2)
+	source = await reopen(0)
+
+	# This basis has rows [(0,-1,0), (1,0,0), (0,0,1)].
+	# It maps Godot +X to +Y, giving a simple known-answer conversion.
+	var parent_basis = Basis(
+		Vector3(0.0, 1.0, 0.0),
+		Vector3(-1.0, 0.0, 0.0),
+		Vector3(0.0, 0.0, 1.0)
+	)
+	var objects: Array = []
+	collect_class(editor, "Sr2Object", objects)
+	check(not objects.is_empty(), "parent-aware fixture object is missing")
+	if objects.is_empty():
+		return
+	var object_mesh = objects[0].get_node_or_null("mesh") as Node3D
+	check(object_mesh != null, "parent-aware object mesh is missing")
+	if object_mesh == null:
+		return
+	object_mesh.global_transform = Transform3D(parent_basis, object_mesh.global_position)
+	await frames(2)
+
+	# The source is unparented, so its parent basis is identity.
+	editor.copy_light_params()
+	var target := await reopen(1)
+	check(target != null, "parent-aware target inspector is missing")
+	if target == null:
+		return
+	target.set_parent(1)
+	await frames(4)
+	target = await reopen(1)
+	var target_before := inspector_state(target)
+	check(target_before.options[0] == 1, "parent-aware target parent was not set")
+	var target_position: Array = target_before.spins.slice(0, 3)
+
+	editor.paste_light_params()
+	await frames(4)
+	var target_after := inspector_state(current_inspector())
+	check(target_after.options[0] == target_before.options[0], "paste changed the target parent")
+	for index in range(3):
+		check(abs(target_after.spins[index] - target_position[index]) < 0.001, "paste changed target position")
+
+	# SR2 [-1,0,0] is Godot +X. Expressing that world direction in the
+	# target parent requires the inverse parent rotation, giving Godot -Y
+	# and therefore SR2 [0,-1,0] in the target parent frame.
+	var expected_direction = [0.0, -1.0, 0.0]
+	for index in range(3):
+		check(abs(target_after.spins[12 + index] - expected_direction[index]) < 0.001, "spotlight direction was not converted into the target parent")
+
+	# Identity source rows use the same inverse parent rotation. Godot's
+	# default Euler order is YXZ.
+	var expected_euler = parent_basis.inverse().orthonormalized().get_euler()
+	for index in range(3):
+		check(abs(target_after.spins[3 + index] - expected_euler[index]) < 0.01, "light rotation was not converted into the target parent")
 
 func finish() -> void:
 	print("LIGHT_SMOKE failures=", failures.size())
@@ -205,4 +290,5 @@ func run() -> void:
 	if reloaded != null:
 		check_copied(source_state, target_before, inspector_state(reloaded), "save/reload")
 
+	await test_parent_aware_paste()
 	await finish()

@@ -14,50 +14,16 @@ use std::{
 };
 
 use godot::classes::{Material, MeshInstance3D, Texture2D};
-use v_types::{ChunkMeshBuffer, LightBlock, MeshBufferType, VolitionError};
+use v_types::{ChunkMeshBuffer, MeshBufferType, VolitionError};
 
-use crate::editor::RenderLayer;
+use super::RenderLayer;
 
-use super::chunk_save::{data_for_save, write_chunk_set};
-use super::{
-    aabb::build_bbox_mesh, godot_vec_to_sr2, object::parse_objects, sr2_vec_to_godot,
-    transform_light_data_to_parent, Sr2Light, Sr2LightData, Sr2Mesh, Sr2MeshInstance, Sr2Object,
-    WorldCollision,
+use super::document::{ChunkDocument, ChunkPaths};
+use super::light_model::{LightId, LightParamsClipboard, Sr2LightData};
+use super::transform::{
+    copy_light_params_to_target, godot_vec_to_sr2, sr2_vec_to_godot, transform_light_data_to_parent,
 };
-
-fn cpu_chunk_path(input: PathBuf) -> Result<PathBuf, VolitionError> {
-    match input.extension().and_then(|extension| extension.to_str()) {
-        Some("chunk_pc") => Ok(input),
-        Some("g_chunk_pc") | Some("peg_pc") | Some("g_peg_pc") => {
-            Ok(input.with_extension("chunk_pc"))
-        }
-        _ => Err(VolitionError::UnexpectedValue {
-            desc: "Expected a .chunk_pc, .g_chunk_pc, .peg_pc, or .g_peg_pc path",
-            got: 0,
-        }),
-    }
-}
-
-fn companion_paths(cpu_path: &Path) -> [PathBuf; 3] {
-    [
-        cpu_path.with_extension("g_chunk_pc"),
-        cpu_path.with_extension("peg_pc"),
-        cpu_path.with_extension("g_peg_pc"),
-    ]
-}
-
-struct ChunkPaths {
-    cpu: PathBuf,
-    companions: [PathBuf; 3],
-}
-
-impl ChunkPaths {
-    fn new(input: PathBuf) -> Result<Self, VolitionError> {
-        let cpu = cpu_chunk_path(input)?;
-        let companions = companion_paths(&cpu);
-        Ok(Self { cpu, companions })
-    }
-}
+use super::{aabb::build_bbox_mesh, Sr2Light, Sr2Mesh, Sr2MeshInstance, Sr2Object, WorldCollision};
 
 fn object_placement<'a>(
     geometry: &'a v_types::ChunkGeometry,
@@ -72,26 +38,31 @@ fn object_placement<'a>(
         })
 }
 
-/// This [Node] is the Godot-representation of the entire SR2 Chunk, including CPU/GPU chunkfiles and the peg file.
+fn missing_light(id: LightId) -> VolitionError {
+    VolitionError::UnexpectedValue {
+        desc: "Light ID does not exist",
+        got: i32::try_from(id).unwrap_or(i32::MAX),
+    }
+}
+
+fn invalid_edit(desc: &'static str) -> VolitionError {
+    VolitionError::UnexpectedValue { desc, got: 0 }
+}
+
+/// Godot scene facade for a [`ChunkDocument`]. Raw data and parsed geometry are
+/// owned by the document; scene vectors are derived views of its canonical entries.
 #[derive(Debug, GodotClass)]
 #[class(no_init, base=Node)]
 pub struct Chunk {
-    pub data: v_types::Chunk,
-    source_path: PathBuf,
-    dirty: bool,
-    geometry_dirty: bool,
-    pub geometry: v_types::ChunkGeometry,
-    light_block: Option<LightBlock>,
+    document: ChunkDocument,
 
-    pub chunk_bbox: Gd<MeshInstance3D>,
-
-    pub world_collision: Gd<WorldCollision>,
-
-    pub meshes: Vec<Sr2Mesh>,
-    pub objects: Vec<Gd<Sr2Object>>,
-    pub lights: Vec<Gd<Sr2Light>>,
-    pub objects_parent: Gd<Node>,
-    pub lights_parent: Gd<Node>,
+    chunk_bbox: Gd<MeshInstance3D>,
+    world_collision: Gd<WorldCollision>,
+    meshes: Vec<Sr2Mesh>,
+    objects: Vec<Gd<Sr2Object>>,
+    lights: Vec<Gd<Sr2Light>>,
+    objects_parent: Gd<Node>,
+    lights_parent: Gd<Node>,
 
     base: Base<Node>,
 }
@@ -104,7 +75,6 @@ impl INode for Chunk {
         let mut chunk_bbox = self.chunk_bbox.clone();
         chunk_bbox.set_material_override(&chunk_bbox_mat);
         chunk_bbox.set_name("chunk_bbox");
-
         self.base_mut().add_child(&chunk_bbox);
 
         let mut objects_parent = self.objects_parent.clone();
@@ -129,7 +99,6 @@ impl INode for Chunk {
             self.place_light(light, position);
         }
         let world_collision = self.world_collision.clone();
-
         self.base_mut().add_child(&world_collision);
     }
 }
@@ -164,282 +133,328 @@ impl Chunk {
         let bytes = std::fs::read(&cpu_path)?;
         let data = v_types::Chunk::from_bytes(&bytes)?;
         let mut geometry = data.static_geometry()?;
-        let (lights, light_block) = light_nodes(&data)?;
-
         if gpu_path.exists() {
             load_gpu_buffers(gpu_path, &mut geometry.mesh_buffers)?;
         }
+        let document = ChunkDocument::new(data, geometry, cpu_path)?;
+        let lights = light_nodes(&document);
 
         let mut chunk_bbox = MeshInstance3D::new_alloc();
         chunk_bbox.set_mesh(&build_bbox_mesh(
-            sr2_vec_to_godot(&data.header.bbox_min),
-            sr2_vec_to_godot(&data.header.bbox_max),
+            sr2_vec_to_godot(&document.data().header.bbox_min),
+            sr2_vec_to_godot(&document.data().header.bbox_max),
         ));
         chunk_bbox.set_layer_mask(RenderLayer::BBox.mask());
 
-        let world_collision = WorldCollision::from_bytes(&geometry.collision_data)?;
-
-        let meshes = geometry
+        let world_collision = WorldCollision::from_bytes(&document.geometry().collision_data)?;
+        let meshes = document
+            .geometry()
             .meshes
             .iter()
-            .map(|mesh| Sr2Mesh::from_sr2(mesh, &geometry.mesh_buffers))
+            .map(|mesh| Sr2Mesh::from_sr2(mesh, &document.geometry().mesh_buffers))
             .collect::<Result<Vec<_>, _>>()?;
-
-        let objects = parse_objects(&geometry.remaining_data, data.header.num_objects as usize)?
-            .into_iter()
+        let objects = document
+            .objects()
+            .iter()
+            .cloned()
             .map(|object| {
-                let placement = object_placement(&geometry, &object)?;
+                let placement = object_placement(document.geometry(), &object)?;
                 let mesh_inst = Sr2MeshInstance::from_sr2(placement, &meshes)?;
                 Ok(Sr2Object::from_sr2(object, mesh_inst))
             })
             .collect::<Result<Vec<_>, VolitionError>>()?;
 
-        let this = Gd::from_init_fn(|base| Self {
-            data,
-            source_path: cpu_path,
-            dirty: false,
-            geometry_dirty: false,
-            geometry,
-            light_block,
-
+        Ok(Gd::from_init_fn(|base| Self {
+            document,
             chunk_bbox,
-
             world_collision,
-
             meshes,
             objects,
             lights,
             objects_parent: Node::new_alloc(),
             lights_parent: Node::new_alloc(),
-
             base,
-        });
-
-        Ok(this)
+        }))
     }
 
-    /// Writes the edited chunk and mirrors the current companion set to the
-    /// output basename. The source path advances only after a complete save.
-    pub fn save<P: Into<PathBuf>>(&mut self, filepath: P) -> Result<(), VolitionError> {
-        let output = filepath.into();
-        let source_companions = companion_paths(&self.source_path);
-        let target_companions = companion_paths(&output);
-        let data = data_for_save(&self.data, &self.geometry, self.geometry_dirty);
-        write_chunk_set(&data, &output, &source_companions, &target_companions)?;
+    pub fn data(&self) -> &v_types::Chunk {
+        self.document.data()
+    }
 
-        self.data = data;
-        self.source_path = output;
-        self.dirty = false;
-        self.geometry_dirty = false;
-        self.base_mut().call_deferred("emit_document_changed", &[]);
-        Ok(())
+    pub fn geometry(&self) -> &v_types::ChunkGeometry {
+        self.document.geometry()
+    }
+
+    pub fn objects(&self) -> &[Gd<Sr2Object>] {
+        &self.objects
+    }
+
+    pub fn document_objects(&self) -> &[super::object::ChunkObject] {
+        self.document.objects()
+    }
+
+    pub fn lights(&self) -> &[Gd<Sr2Light>] {
+        &self.lights
+    }
+
+    pub fn meshes(&self) -> &[Sr2Mesh] {
+        &self.meshes
+    }
+
+    pub fn light_entries(&self) -> &[super::light_model::LightEntry] {
+        self.document.light_entries()
     }
 
     pub fn source_path(&self) -> &Path {
-        &self.source_path
+        self.document.source_path()
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty || self.geometry_dirty
+        self.document.is_dirty()
     }
 
-    /// Marks parsed geometry for serialization on the next save. Light-only
-    /// saves continue to preserve the original `static_geom` bytes.
+    pub fn save<P: Into<PathBuf>>(&mut self, filepath: P) -> Result<(), VolitionError> {
+        self.document.save(filepath)?;
+        self.notify_document_changed();
+        Ok(())
+    }
+
     pub fn mark_geometry_dirty(&mut self) {
-        self.geometry_dirty = true;
-        self.mark_dirty();
+        self.document.mark_geometry_dirty();
+        self.notify_document_changed();
     }
 
-    fn mark_dirty(&mut self) {
-        if self.dirty {
-            return;
-        }
-        self.dirty = true;
+    fn notify_document_changed(&mut self) {
         self.base_mut().call_deferred("emit_document_changed", &[]);
     }
 
+    fn notify_lights_changed(&mut self) {
+        self.base_mut().call_deferred("emit_lights_changed", &[]);
+    }
+
     pub fn bounds_center(&self) -> Vector3 {
-        let min = self.data.header.bbox_min;
-        let max = self.data.header.bbox_max;
+        let min = self.document.data().header.bbox_min;
+        let max = self.document.data().header.bbox_max;
         let center = min + (max - min) / 2.;
         sr2_vec_to_godot(&center)
     }
 
-    pub fn light_data(&self, index: usize) -> Option<Sr2LightData> {
-        light_editor_data_from_block(self.light_block.as_ref()?, index)
+    pub fn light_id_at(&self, index: usize) -> Option<LightId> {
+        self.document
+            .light_entries()
+            .get(index)
+            .map(|entry| entry.id())
     }
 
-    /// Appends a light and returns its index in the chunk and light browser.
-    pub fn add_light(&mut self, data: Sr2LightData) -> Option<usize> {
-        let mut editors = match self.light_block.as_ref() {
-            Some(block) => light_editors_from_block(block)?,
-            None => Vec::new(),
+    pub fn light_index(&self, id: LightId) -> Option<usize> {
+        self.document.light_index(id)
+    }
+
+    pub fn light_by_id(&self, id: LightId) -> Option<Gd<Sr2Light>> {
+        self.lights
+            .iter()
+            .find(|light| light.bind().id() == id)
+            .cloned()
+    }
+
+    pub fn light_data(&self, id: LightId) -> Option<Sr2LightData> {
+        self.document.light_data(id)
+    }
+
+    pub fn add_light(&mut self, data: Sr2LightData) -> Result<LightId, VolitionError> {
+        let id = self.document.add_light(data)?;
+        let (light_data, name) = {
+            let entry = self
+                .document
+                .light_entry(id)
+                .ok_or_else(|| missing_light(id))?;
+            (entry.data().data.clone(), entry.data().name.clone())
         };
-        let index = editors.len();
-        editors.push(data);
-        let new_block = light_block_from_editor_data(&mut editors)?;
-
         let texture: Gd<Texture2D> = load("res://assets/ui/icons/icon_lightbulb.png");
-        let light_data = editors[index].data.clone();
-        let name = editors[index].name.clone();
         let position = sr2_vec_to_godot(&light_data.position);
-        let light = Sr2Light::from_sr2(&light_data, &name, &texture);
-
-        self.data.lights = Some(new_block.to_bytes());
-        self.light_block = Some(new_block);
+        let light = Sr2Light::from_sr2(id, &light_data, &name, &texture);
         self.lights.push(light.clone());
+        self.sync_light_scene_order();
         self.place_light(light, position);
-        self.mark_dirty();
-        self.base_mut().call_deferred("emit_lights_changed", &[]);
-        Some(index)
+        self.notify_lights_changed();
+        self.notify_document_changed();
+        Ok(id)
     }
 
-    /// Duplicates a light with all of its editor data and returns the new index.
-    pub fn duplicate_light(&mut self, index: usize) -> Option<usize> {
-        let data = self.light_data(index)?;
+    pub fn duplicate_light(&mut self, id: LightId) -> Result<LightId, VolitionError> {
+        let data = self.light_data(id).ok_or_else(|| missing_light(id))?;
         self.add_light(data)
     }
 
-    /// Copies all light parameters from `source` to `target`, preserving the
-    /// target's position and parent.
-    pub fn paste_light_params(&mut self, source: &Sr2LightData, target: usize) -> bool {
-        let Some(target_data) = self.light_data(target) else {
-            return false;
-        };
-        let mut data = source.clone();
-        data.data.position = target_data.data.position;
-        data.data.parent_object_idx = target_data.data.parent_object_idx;
-        self.update_light(target, data)
-    }
-
-    /// Removes a light, remaps the unknown-light index array, and regenerates
-    /// the cull tree for the remaining lights.
-    pub fn delete_light(&mut self, index: usize) -> bool {
-        let Some(old_block) = self.light_block.clone() else {
-            return false;
-        };
-        if index >= old_block.lights.len() || index >= self.lights.len() {
-            return false;
-        }
-        let Some(mut editors) = light_editors_from_block(&old_block) else {
-            return false;
-        };
-        editors.remove(index);
-        let Some(new_block) = light_block_from_editor_data(&mut editors) else {
-            return false;
-        };
-        let bytes = new_block.to_bytes();
-
-        let mut light = self.lights.remove(index);
+    pub fn delete_light(&mut self, id: LightId) -> Result<(), VolitionError> {
+        let scene_index = self
+            .lights
+            .iter()
+            .position(|light| light.bind().id() == id)
+            .ok_or_else(|| missing_light(id))?;
+        self.document.delete_light(id)?;
+        let mut light = self.lights.remove(scene_index);
         if let Some(mut parent) = light.get_parent() {
             parent.remove_child(&light);
         }
         light.queue_free();
-
-        self.data.lights = Some(bytes);
-        self.light_block = Some(new_block);
-        self.mark_dirty();
-        self.base_mut().call_deferred("emit_lights_changed", &[]);
-        true
+        self.sync_light_scene_order();
+        self.notify_lights_changed();
+        self.notify_document_changed();
+        Ok(())
     }
 
-    /// Moves a light to a world-space position and writes the corresponding local
-    /// position back into the chunk data.
-    pub fn move_light(&mut self, index: usize, world_position: Vector3) -> bool {
-        let Some(mut data) = self.light_data(index) else {
-            return false;
-        };
-        let Some(light) = self.lights.get(index).cloned() else {
-            return false;
-        };
+    pub fn reorder_light(&mut self, id: LightId, new_index: usize) -> Result<(), VolitionError> {
+        if self.light_by_id(id).is_none() {
+            return Err(missing_light(id));
+        }
+        if new_index >= self.document.light_entries().len() {
+            return Err(invalid_edit("Light reorder index is out of range"));
+        }
+        self.document.reorder_light(id, new_index)?;
+        self.sync_light_scene_order();
+        self.notify_lights_changed();
+        self.notify_document_changed();
+        Ok(())
+    }
+
+    pub fn move_light(
+        &mut self,
+        id: LightId,
+        world_position: Vector3,
+    ) -> Result<(), VolitionError> {
+        let mut data = self.light_data(id).ok_or_else(|| missing_light(id))?;
+        let light = self.light_by_id(id).ok_or_else(|| missing_light(id))?;
         let local_position = match light.get_parent_node_3d() {
             Some(parent) => parent.get_global_transform().affine_inverse() * world_position,
             None => world_position,
         };
         data.data.position = godot_vec_to_sr2(&local_position);
-        self.update_light(index, data)
+        self.update_light(id, data)
     }
 
-    pub fn update_light_rotation(&mut self, index: usize, rotation: v_types::Light) -> bool {
-        let Some(mut data) = self.light_data(index) else {
-            return false;
-        };
-        data.data = rotation;
-        self.update_light(index, data)
+    pub fn rotate_light(
+        &mut self,
+        id: LightId,
+        rotation: [f32; 9],
+        direction: [f32; 3],
+    ) -> Result<(), VolitionError> {
+        let mut data = self.light_data(id).ok_or_else(|| missing_light(id))?;
+        data.data.rotation = rotation;
+        data.data.unk_0x30 = direction[0];
+        data.data.unk_0x34 = direction[1];
+        data.data.unk_0x38 = direction[2];
+        self.update_light(id, data)
     }
 
-    pub fn update_light(&mut self, index: usize, mut data: Sr2LightData) -> bool {
-        let Some(old_block) = self.light_block.clone() else {
-            return false;
-        };
-        if index >= old_block.lights.len() {
-            return false;
+    pub fn copy_light_params(&self, id: LightId) -> Option<LightParamsClipboard> {
+        let data = self.light_data(id)?;
+        let parent_basis = self.light_parent_basis(id)?;
+        Some(LightParamsClipboard { data, parent_basis })
+    }
+
+    pub fn paste_light_params(
+        &mut self,
+        source: &LightParamsClipboard,
+        target: LightId,
+    ) -> Result<(), VolitionError> {
+        let target_data = self
+            .light_data(target)
+            .ok_or_else(|| missing_light(target))?;
+        let target_parent = self
+            .light_parent_basis(target)
+            .ok_or_else(|| missing_light(target))?;
+        let copied = copy_light_params_to_target(
+            &source.data.data,
+            source.parent_basis,
+            &target_data.data,
+            target_parent,
+        )
+        .ok_or_else(|| invalid_edit("Could not transform copied light orientation"))?;
+        let mut data = source.data.clone();
+        data.data = copied;
+        self.update_light(target, data)
+    }
+
+    pub fn update_light(
+        &mut self,
+        id: LightId,
+        mut data: Sr2LightData,
+    ) -> Result<(), VolitionError> {
+        let parent_valid = data.data.parent_object_idx == -1
+            || (data.data.parent_object_idx >= 0
+                && (data.data.parent_object_idx as usize) < self.objects.len());
+        if !parent_valid {
+            return Err(invalid_edit("Light parent object index is out of range"));
         }
-        let Some(mut light) = self.lights.get(index).cloned() else {
-            return false;
-        };
-        let parent_changed = old_block
-            .lights
-            .get(index)
-            .map(|light| light.parent_object_idx)
-            != Some(data.data.parent_object_idx);
-        let browser_changed = old_block.names.get(index).map(String::as_str)
-            != Some(data.name.as_str())
-            || parent_changed;
+        let old_data = self.light_data(id).ok_or_else(|| missing_light(id))?;
+        let mut light = self.light_by_id(id).ok_or_else(|| missing_light(id))?;
+        let parent_changed = old_data.data.parent_object_idx != data.data.parent_object_idx;
+        let browser_changed = old_data.name != data.name || parent_changed;
 
         if parent_changed {
             let old_parent = light
                 .get_parent_node_3d()
                 .map(|parent| parent.get_global_transform())
                 .unwrap_or(Transform3D::IDENTITY);
-            let new_parent = self.light_parent_transform(data.data.parent_object_idx);
+            let new_parent = self
+                .light_parent_transform(data.data.parent_object_idx)
+                .ok_or_else(|| invalid_edit("Light parent object index is out of range"))?;
             let local_transform = new_parent.affine_inverse() * light.get_global_transform();
             if !local_transform.is_finite() {
-                return false;
+                return Err(invalid_edit("Light parent transform is not finite"));
             }
             let relative_basis = new_parent.basis.inverse() * old_parent.basis;
-            let Some(mut transformed) = transform_light_data_to_parent(&data.data, relative_basis)
-            else {
-                return false;
-            };
+            let mut transformed = transform_light_data_to_parent(&data.data, relative_basis)
+                .ok_or_else(|| invalid_edit("Could not transform light into its new parent"))?;
             transformed.position = godot_vec_to_sr2(&local_transform.origin);
             data.data = transformed;
         }
 
-        let mut editors = Vec::with_capacity(old_block.lights.len());
-        for light_index in 0..old_block.lights.len() {
-            let Some(editor) = light_editor_data_from_block(&old_block, light_index) else {
-                return false;
-            };
-            editors.push(editor);
-        }
-        editors[index] = data;
-        let Some(new_block) = light_block_from_editor_data(&mut editors) else {
-            return false;
-        };
-        let bytes = new_block.to_bytes();
-        self.data.lights = Some(bytes);
-        self.light_block = Some(new_block);
-
-        let updated = editors[index].clone();
+        self.document.update_light(id, data)?;
+        let updated = self.light_data(id).ok_or_else(|| missing_light(id))?;
         let position = sr2_vec_to_godot(&updated.data.position);
         light.bind_mut().apply_data(&updated);
         self.place_light(light, position);
-
-        self.mark_dirty();
         if browser_changed {
-            self.base_mut().call_deferred("emit_lights_changed", &[]);
+            self.notify_lights_changed();
         }
-        true
+        self.notify_document_changed();
+        Ok(())
     }
 
-    fn light_parent_transform(&self, parent_index: i32) -> Transform3D {
-        if parent_index >= 0 {
-            if let Some(object) = self.objects.get(parent_index as usize) {
-                return object.bind().mesh_instance().get_global_transform();
-            }
+    fn light_parent_transform(&self, parent_index: i32) -> Option<Transform3D> {
+        if parent_index < 0 {
+            return Some(Transform3D::IDENTITY);
         }
-        Transform3D::IDENTITY
+        let object = self.objects.get(parent_index as usize)?;
+        Some(object.bind().mesh_instance().get_global_transform())
+    }
+
+    fn light_parent_basis(&self, id: LightId) -> Option<Basis> {
+        let light = self.light_by_id(id)?;
+        Some(
+            light
+                .get_parent_node_3d()
+                .map(|parent| parent.get_global_transform().basis)
+                .unwrap_or(Basis::IDENTITY),
+        )
+    }
+
+    fn sync_light_scene_order(&mut self) {
+        let order: Vec<LightId> = self
+            .document
+            .light_entries()
+            .iter()
+            .map(|entry| entry.id())
+            .collect();
+        self.lights.sort_by_key(|light| {
+            let id = light.bind().id();
+            order
+                .iter()
+                .position(|ordered| *ordered == id)
+                .unwrap_or(usize::MAX)
+        });
     }
 
     fn place_light(&mut self, mut light: Gd<Sr2Light>, position: Vector3) {
@@ -489,124 +504,16 @@ impl Chunk {
     }
 }
 
-fn light_editors_from_block(block: &LightBlock) -> Option<Vec<Sr2LightData>> {
-    (0..block.lights.len())
-        .map(|index| light_editor_data_from_block(block, index))
-        .collect()
-}
-
-fn light_editor_data_from_block(block: &LightBlock, index: usize) -> Option<Sr2LightData> {
-    let light = block.lights.get(index)?.clone();
-    let num_unkshorts_neg = light.num_unkshorts < 0;
-    let name = block.names.get(index)?.clone();
-
-    let keyframe_start = block
-        .lights
-        .iter()
-        .take(index)
-        .try_fold(0_usize, |start, light| {
-            start.checked_add(light.num_brightness_keyframes as usize)
-        })?;
-    let keyframe_end = keyframe_start.checked_add(light.num_brightness_keyframes as usize)?;
-    let brightness_keyframes = block
-        .brightness_keyframes
-        .get(keyframe_start..keyframe_end)?
-        .to_vec();
-
-    let unkshorts_start = block
-        .lights
-        .iter()
-        .take(index)
-        .try_fold(0_usize, |start, light| {
-            start.checked_add(light.num_unkshorts.unsigned_abs() as usize)
-        })?;
-    let unkshorts_end = unkshorts_start.checked_add(light.num_unkshorts.unsigned_abs() as usize)?;
-    let unkshorts = block
-        .unkshorts
-        .get(unkshorts_start..unkshorts_end)?
-        .to_vec();
-
-    let included_in_unknown_array = u16::try_from(index)
-        .ok()
-        .is_some_and(|index| block.unknowns.contains(&index));
-
-    Some(Sr2LightData {
-        data: light,
-        name,
-        brightness_keyframes,
-        unkshorts,
-        num_unkshorts_neg,
-        included_in_unknown_array,
-    })
-}
-
-fn light_block_from_editor_data(editors: &mut [Sr2LightData]) -> Option<LightBlock> {
-    if editors.len() > u16::MAX as usize + 1 {
-        return None;
-    }
-
-    let mut lights = Vec::with_capacity(editors.len());
-    let mut names = Vec::with_capacity(editors.len());
-    let mut brightness_keyframes = Vec::new();
-    let mut unkshorts = Vec::new();
-    let mut unknowns = Vec::new();
-
-    for (index, editor) in editors.iter_mut().enumerate() {
-        editor.data.num_brightness_keyframes =
-            u32::try_from(editor.brightness_keyframes.len()).ok()?;
-        let unkshort_count = i32::try_from(editor.unkshorts.len()).ok()?;
-        editor.data.num_unkshorts = if editor.num_unkshorts_neg {
-            -unkshort_count
-        } else {
-            unkshort_count
-        };
-
-        names.push(editor.name.clone());
-        brightness_keyframes.extend_from_slice(&editor.brightness_keyframes);
-        unkshorts.extend_from_slice(&editor.unkshorts);
-        if editor.included_in_unknown_array {
-            unknowns.push(u16::try_from(index).ok()?);
-        }
-        lights.push(editor.data.clone());
-    }
-
-    let cull_tree = v_types::LightCullTree::generate(&lights);
-    Some(LightBlock {
-        lights,
-        names,
-        brightness_keyframes,
-        unkshorts,
-        cull_tree,
-        unknowns,
-    })
-}
-
-fn light_nodes(
-    data: &v_types::Chunk,
-) -> Result<(Vec<Gd<Sr2Light>>, Option<LightBlock>), VolitionError> {
-    let Some(raw_lights) = &data.lights else {
-        return Ok((Vec::new(), None));
-    };
-    let (light_block, _) = LightBlock::from_bytes(raw_lights, 0)?;
+fn light_nodes(document: &ChunkDocument) -> Vec<Gd<Sr2Light>> {
     let texture: Gd<Texture2D> = load("res://assets/ui/icons/icon_lightbulb.png");
-
-    let lights = light_block
-        .lights
+    document
+        .light_entries()
         .iter()
-        .enumerate()
-        .map(|(index, light)| {
-            let name = light_block
-                .names
-                .get(index)
-                .map(String::as_str)
-                .unwrap_or("Unnamed light");
-            let mut node = Sr2Light::from_sr2(light, name, &texture);
-            //node.set_name(format!("light_{index}").as_str());
-            node
+        .map(|entry| {
+            let data = entry.data();
+            Sr2Light::from_sr2(entry.id(), &data.data, &data.name, &texture)
         })
-        .collect();
-
-    Ok((lights, Some(light_block)))
+        .collect()
 }
 
 fn load_gpu_buffers(path: &Path, buffers: &mut [ChunkMeshBuffer]) -> Result<(), VolitionError> {
@@ -655,9 +562,12 @@ fn seek_align<R: Seek>(reader: &mut R, alignment: u64) -> Result<(), VolitionErr
 
 #[cfg(test)]
 mod tests {
+    use super::super::document::{companion_paths, cpu_chunk_path, ChunkPaths};
+    use super::super::light_model::{light_block_from_editor_data, light_editor_data_from_block};
+    use super::super::object::parse_objects;
     use super::*;
     use crate::sr2_godot::mesh::{buffer_for_header, validate_mesh};
-    use v_types::{Light, Vector};
+    use v_types::{Light, LightBlock, Vector};
 
     fn fixture(relative: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))

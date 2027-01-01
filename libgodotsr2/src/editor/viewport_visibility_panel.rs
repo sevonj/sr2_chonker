@@ -13,7 +13,8 @@ use godot::classes::{
     CheckBox, Font, IPanelContainer, Label, PanelContainer, StyleBox, VBoxContainer,
 };
 
-use super::{CameraRigOrbit, RenderLayer};
+use super::CameraRigOrbit;
+use crate::sr2_godot::RenderLayer;
 
 /// Renders a grid at scene floor
 #[derive(Debug, GodotClass)]
@@ -41,22 +42,30 @@ impl IPanelContainer for ViewportVisibilityPanel {
 
     fn process(&mut self, _delta: f64) {
         let cam = &self.camera.bind().camera;
-        self.check_grid
-            .set_pressed_no_signal(cam.get_cull_mask_value(RenderLayer::Gizmos as i32));
-        self.check_common
-            .set_pressed_no_signal(cam.get_cull_mask_value(RenderLayer::Common as i32));
-        self.check_lights
-            .set_pressed_no_signal(cam.get_cull_mask_value(RenderLayer::Lights as i32));
-        self.check_light_shapes
-            .set_pressed_no_signal(cam.get_cull_mask_value(RenderLayer::LightShapes as i32));
-        self.check_collision
-            .set_pressed_no_signal(cam.get_cull_mask_value(RenderLayer::Collisions as i32));
-        self.check_bbox
-            .set_pressed_no_signal(cam.get_cull_mask_value(RenderLayer::BBox as i32));
-        self.check_unk_misc
-            .set_pressed_no_signal(cam.get_cull_mask_value(RenderLayer::Unknown as i32));
-        self.check_markers
-            .set_pressed_no_signal(cam.get_cull_mask_value(RenderLayer::Markers as i32));
+        self.check_grid.set_pressed_no_signal(
+            cam.get_cull_mask_value(RenderLayer::Gizmos.layer_number() as i32),
+        );
+        self.check_common.set_pressed_no_signal(
+            cam.get_cull_mask_value(RenderLayer::Common.layer_number() as i32),
+        );
+        self.check_lights.set_pressed_no_signal(
+            cam.get_cull_mask_value(RenderLayer::Lights.layer_number() as i32),
+        );
+        self.check_light_shapes.set_pressed_no_signal(
+            cam.get_cull_mask_value(RenderLayer::LightShapes.layer_number() as i32),
+        );
+        self.check_collision.set_pressed_no_signal(
+            cam.get_cull_mask_value(RenderLayer::Collisions.layer_number() as i32),
+        );
+        self.check_bbox.set_pressed_no_signal(
+            cam.get_cull_mask_value(RenderLayer::BBox.layer_number() as i32),
+        );
+        self.check_unk_misc.set_pressed_no_signal(
+            cam.get_cull_mask_value(RenderLayer::Unknown.layer_number() as i32),
+        );
+        self.check_markers.set_pressed_no_signal(
+            cam.get_cull_mask_value(RenderLayer::Markers.layer_number() as i32),
+        );
     }
 }
 
@@ -64,10 +73,14 @@ impl IPanelContainer for ViewportVisibilityPanel {
 impl ViewportVisibilityPanel {
     #[func]
     fn set_layer(&mut self, value: bool, layer_number: u32) {
+        let Some(layer) = RenderLayer::from_layer_number(layer_number) else {
+            godot_warn!("Unsupported render layer: {layer_number}");
+            return;
+        };
         self.camera
             .bind_mut()
             .camera
-            .set_cull_mask_value(layer_number as i32, value);
+            .set_cull_mask_value(layer.layer_number() as i32, value);
     }
 }
 
@@ -102,7 +115,7 @@ impl ViewportVisibilityPanel {
         check_grid.connect(
             "toggled",
             &Callable::from_object_method(&self.to_gd(), "set_layer")
-                .bind(&[Variant::from(RenderLayer::Gizmos as u32)]),
+                .bind(&[Variant::from(RenderLayer::Gizmos.layer_number())]),
         );
 
         let mut check_common = self.check_common.clone();
@@ -112,7 +125,7 @@ impl ViewportVisibilityPanel {
         check_common.connect(
             "toggled",
             &Callable::from_object_method(&self.to_gd(), "set_layer")
-                .bind(&[Variant::from(RenderLayer::Common as u32)]),
+                .bind(&[Variant::from(RenderLayer::Common.layer_number())]),
         );
 
         let mut check_lights = self.check_lights.clone();
@@ -122,7 +135,7 @@ impl ViewportVisibilityPanel {
         check_lights.connect(
             "toggled",
             &Callable::from_object_method(&self.to_gd(), "set_layer")
-                .bind(&[Variant::from(RenderLayer::Lights as u32)]),
+                .bind(&[Variant::from(RenderLayer::Lights.layer_number())]),
         );
 
         let mut check_light_shapes = self.check_light_shapes.clone();
@@ -132,7 +145,7 @@ impl ViewportVisibilityPanel {
         check_light_shapes.connect(
             "toggled",
             &Callable::from_object_method(&self.to_gd(), "set_layer")
-                .bind(&[Variant::from(RenderLayer::LightShapes as u32)]),
+                .bind(&[Variant::from(RenderLayer::LightShapes.layer_number())]),
         );
 
         let mut check_collision = self.check_collision.clone();
@@ -142,7 +155,7 @@ impl ViewportVisibilityPanel {
         check_collision.connect(
             "toggled",
             &Callable::from_object_method(&self.to_gd(), "set_layer")
-                .bind(&[Variant::from(RenderLayer::Collisions as u32)]),
+                .bind(&[Variant::from(RenderLayer::Collisions.layer_number())]),
         );
 
         let mut check_bbox = self.check_bbox.clone();
@@ -152,7 +165,7 @@ impl ViewportVisibilityPanel {
         check_bbox.connect(
             "toggled",
             &Callable::from_object_method(&self.to_gd(), "set_layer")
-                .bind(&[Variant::from(RenderLayer::BBox as u32)]),
+                .bind(&[Variant::from(RenderLayer::BBox.layer_number())]),
         );
 
         let mut check_unk_misc = self.check_unk_misc.clone();
@@ -162,7 +175,7 @@ impl ViewportVisibilityPanel {
         check_unk_misc.connect(
             "toggled",
             &Callable::from_object_method(&self.to_gd(), "set_layer")
-                .bind(&[Variant::from(RenderLayer::Unknown as u32)]),
+                .bind(&[Variant::from(RenderLayer::Unknown.layer_number())]),
         );
 
         let mut check_markers = self.check_markers.clone();
@@ -173,7 +186,7 @@ impl ViewportVisibilityPanel {
         check_markers.connect(
             "toggled",
             &Callable::from_object_method(&self.to_gd(), "set_layer")
-                .bind(&[Variant::from(RenderLayer::Markers as u32)]),
+                .bind(&[Variant::from(RenderLayer::Markers.layer_number())]),
         );
 
         let mut vbox = VBoxContainer::new_alloc();

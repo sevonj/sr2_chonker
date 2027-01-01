@@ -13,7 +13,7 @@ use godot::classes::{
 };
 use v_types::{util::read_u32_le, Vector, VolitionError};
 
-use crate::editor::RenderLayer;
+use super::RenderLayer;
 
 use super::sr2_vec_to_godot;
 

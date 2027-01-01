@@ -70,7 +70,7 @@ impl ObjectBrowser {
         let names: Vec<String> = self
             .chunk
             .bind()
-            .objects
+            .objects()
             .iter()
             .map(|object| object.bind().name().to_string())
             .collect();

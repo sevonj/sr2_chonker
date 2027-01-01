@@ -10,7 +10,7 @@ use godot::prelude::*;
 
 use godot::classes::{mesh::PrimitiveType, IMeshInstance3D, Material, MeshInstance3D, SurfaceTool};
 
-use super::RenderLayer;
+use crate::sr2_godot::RenderLayer;
 
 const LINE_LEN: f32 = 2048.0;
 

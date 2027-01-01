@@ -47,7 +47,7 @@ impl TextureBrowser {
         }
 
         let chunk = self.chunk.clone();
-        for (i, name) in chunk.bind().geometry.texture_names.iter().enumerate() {
+        for (i, name) in chunk.bind().geometry().texture_names.iter().enumerate() {
             let mut button = UiListButton::new(name);
             button.connect(
                 "pressed",

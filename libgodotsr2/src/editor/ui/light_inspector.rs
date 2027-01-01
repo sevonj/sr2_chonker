@@ -1,4 +1,3 @@
-use godot::builtin::EulerOrder;
 use godot::classes::control::SizeFlags;
 use godot::prelude::*;
 
@@ -6,10 +5,13 @@ use std::f32::consts::PI;
 
 use godot::classes::{
     Button, CheckBox, ColorPicker, GridContainer, HBoxContainer, IMarginContainer, Label, LineEdit,
-    MarginContainer, OptionButton, SpinBox, VBoxContainer,
+    MarginContainer, OptionButton, VBoxContainer,
 };
 
-use crate::sr2_godot::{Chunk, Sr2LightData};
+use super::inspector_controls::{
+    add_spin_row, add_text_edit_row, add_vector3_row as add_shared_vector3_row, NumberInputOptions,
+};
+use crate::sr2_godot::{rotation_from_euler, rotation_to_euler, Chunk, LightId, Sr2LightData};
 
 const FIELD_POSITION_X: u32 = 0;
 const FIELD_POSITION_Y: u32 = 1;
@@ -35,7 +37,7 @@ const FIELD_UNK_0X90: u32 = 3;
 #[class(no_init, base=MarginContainer)]
 pub struct LightInspector {
     chunk: Gd<Chunk>,
-    light_index: usize,
+    light_id: LightId,
     rotation_euler: [f32; 3],
     keyframe_status: Option<Gd<Label>>,
 
@@ -53,7 +55,7 @@ impl IMarginContainer for LightInspector {
 #[godot_api]
 impl LightInspector {
     #[signal]
-    fn parent_changed(idx: u32);
+    fn parent_changed(id: i64);
 
     #[signal]
     fn parent_selected(idx: u32);
@@ -63,7 +65,7 @@ impl LightInspector {
 
     #[func]
     fn set_number(&mut self, value: f64, field: u32) {
-        let Some(mut data) = self.chunk.bind().light_data(self.light_index) else {
+        let Some(mut data) = self.chunk.bind().light_data(self.light_id) else {
             return;
         };
         let value = value as f32;
@@ -96,10 +98,9 @@ impl LightInspector {
                 let axis = (field - FIELD_ROTATION_START) as usize;
                 let mut euler = self.rotation_euler;
                 euler[axis] = value;
-                let rotation = rotation_from_euler(euler);
-                if rotation.iter().any(|value| !value.is_finite()) {
+                let Some(rotation) = rotation_from_euler(euler) else {
                     return;
-                }
+                };
                 data.data.rotation = rotation;
                 if self.update(data) {
                     self.rotation_euler = euler;
@@ -113,7 +114,7 @@ impl LightInspector {
 
     #[func]
     fn set_integer(&mut self, value: f64, field: u32) {
-        let Some(mut data) = self.chunk.bind().light_data(self.light_index) else {
+        let Some(mut data) = self.chunk.bind().light_data(self.light_id) else {
             return;
         };
         let Some(value) = finite_i64(value) else {
@@ -163,7 +164,7 @@ impl LightInspector {
             godot_warn!("Light color components must be finite");
             return;
         }
-        let Some(mut data) = self.chunk.bind().light_data(self.light_index) else {
+        let Some(mut data) = self.chunk.bind().light_data(self.light_id) else {
             return;
         };
         data.data.color.x = color.r;
@@ -174,7 +175,7 @@ impl LightInspector {
 
     #[func]
     fn set_flag(&mut self, value: bool, flag: i32) {
-        let Some(mut data) = self.chunk.bind().light_data(self.light_index) else {
+        let Some(mut data) = self.chunk.bind().light_data(self.light_id) else {
             return;
         };
         if value {
@@ -187,7 +188,7 @@ impl LightInspector {
 
     #[func]
     fn set_light_name(&mut self, value: GString) {
-        let Some(mut data) = self.chunk.bind().light_data(self.light_index) else {
+        let Some(mut data) = self.chunk.bind().light_data(self.light_id) else {
             return;
         };
         data.name = value.to_string();
@@ -196,7 +197,7 @@ impl LightInspector {
 
     #[func]
     fn set_parent(&mut self, selected: i64) {
-        let object_count = self.chunk.bind().objects.len();
+        let object_count = self.chunk.bind().objects().len();
         let parent = if selected <= 0 {
             -1
         } else if selected as usize <= object_count {
@@ -204,21 +205,21 @@ impl LightInspector {
         } else {
             return;
         };
-        let Some(mut data) = self.chunk.bind().light_data(self.light_index) else {
+        let Some(mut data) = self.chunk.bind().light_data(self.light_id) else {
             return;
         };
         let parent_changed = data.data.parent_object_idx != parent;
         data.data.parent_object_idx = parent;
         if self.update(data) && parent_changed {
-            let index = self.light_index as u32;
+            let id = self.light_id as i64;
             self.base_mut()
-                .emit_signal("parent_changed", &[Variant::from(index)]);
+                .emit_signal("parent_changed", &[Variant::from(id)]);
         }
     }
 
     #[func]
     fn select_parent(&mut self) {
-        let Some(data) = self.chunk.bind().light_data(self.light_index) else {
+        let Some(data) = self.chunk.bind().light_data(self.light_id) else {
             return;
         };
         let Ok(parent) = u32::try_from(data.data.parent_object_idx) else {
@@ -230,7 +231,7 @@ impl LightInspector {
 
     #[func]
     fn set_unknown_array(&mut self, value: bool) {
-        let Some(mut data) = self.chunk.bind().light_data(self.light_index) else {
+        let Some(mut data) = self.chunk.bind().light_data(self.light_id) else {
             return;
         };
         data.included_in_unknown_array = value;
@@ -239,7 +240,7 @@ impl LightInspector {
 
     #[func]
     fn set_unkshort_sign(&mut self, value: bool) {
-        let Some(mut data) = self.chunk.bind().light_data(self.light_index) else {
+        let Some(mut data) = self.chunk.bind().light_data(self.light_id) else {
             return;
         };
         data.num_unkshorts_neg = value;
@@ -248,7 +249,7 @@ impl LightInspector {
 
     #[func]
     fn set_keyframes(&mut self, value: GString) {
-        let Some(mut data) = self.chunk.bind().light_data(self.light_index) else {
+        let Some(mut data) = self.chunk.bind().light_data(self.light_id) else {
             return;
         };
         let text = value.to_string();
@@ -269,7 +270,7 @@ impl LightInspector {
 
     #[func]
     fn set_unkshorts(&mut self, value: GString) {
-        let Some(mut data) = self.chunk.bind().light_data(self.light_index) else {
+        let Some(mut data) = self.chunk.bind().light_data(self.light_id) else {
             return;
         };
         let Some(values) = parse_u16_list(&value.to_string()) else {
@@ -282,10 +283,10 @@ impl LightInspector {
 }
 
 impl LightInspector {
-    pub fn new(chunk: Gd<Chunk>, light_index: usize) -> Gd<Self> {
+    pub fn new(chunk: Gd<Chunk>, light_id: LightId) -> Gd<Self> {
         Gd::from_init_fn(|base| Self {
             chunk,
-            light_index,
+            light_id,
             rotation_euler: [0.0; 3],
             keyframe_status: None,
             base,
@@ -301,16 +302,16 @@ impl LightInspector {
 
     fn update(&mut self, data: Sr2LightData) -> bool {
         self.base_mut().emit_signal("edit_started", &[]);
-        if !self.chunk.bind_mut().update_light(self.light_index, data) {
-            godot_warn!("Could not update light {}", self.light_index);
+        if let Err(error) = self.chunk.bind_mut().update_light(self.light_id, data) {
+            godot_warn!("Could not update light {}: {error}", self.light_id);
             return false;
         }
         true
     }
 
     fn setup_ui(&mut self) {
-        let Some(data) = self.chunk.bind().light_data(self.light_index) else {
-            godot_error!("Invalid light index: {}", self.light_index);
+        let Some(data) = self.chunk.bind().light_data(self.light_id) else {
+            godot_error!("Invalid light ID: {}", self.light_id);
             return;
         };
         self.rotation_euler = rotation_to_euler(data.data.rotation);
@@ -525,26 +526,6 @@ impl LightInspector {
     }
 }
 
-fn add_text_edit_row(
-    grid: &mut Gd<GridContainer>,
-    title: &str,
-    value: &str,
-    inspector: &Gd<LightInspector>,
-    signal: &str,
-    method: &str,
-) {
-    let mut title_label = Label::new_alloc();
-    title_label.set_text(title);
-    grid.add_child(&title_label);
-
-    let mut input = LineEdit::new_alloc();
-    input.set_name(method);
-    input.set_text(value);
-    input.set_h_size_flags(SizeFlags::EXPAND_FILL);
-    input.connect(signal, &Callable::from_object_method(inspector, method));
-    grid.add_child(&input);
-}
-
 fn add_keyframe_row(
     grid: &mut Gd<GridContainer>,
     value: &str,
@@ -592,7 +573,7 @@ fn add_parent_row(
 
     let objects: Vec<String> = chunk
         .bind()
-        .objects
+        .objects()
         .iter()
         .map(|object| object.bind().name().to_string())
         .collect();
@@ -646,10 +627,15 @@ fn add_number_row(
     field: u32,
     inspector: &Gd<LightInspector>,
 ) {
-    let mut title_label = Label::new_alloc();
-    title_label.set_text(title);
-    grid.add_child(&title_label);
-    grid.add_child(&make_number_input(value, field, inspector));
+    add_spin_row(
+        grid,
+        title,
+        value as f64,
+        number_options(field),
+        inspector,
+        "set_number",
+        field,
+    );
 }
 
 fn add_integer_row(
@@ -660,47 +646,35 @@ fn add_integer_row(
     signed: bool,
     inspector: &Gd<LightInspector>,
 ) {
-    let mut title_label = Label::new_alloc();
-    title_label.set_text(title);
-    grid.add_child(&title_label);
-
-    let mut input = SpinBox::new_alloc();
-    if signed {
-        input.set_min(i32::MIN as f64);
-        input.set_max(i32::MAX as f64);
-    } else {
-        input.set_min(0.0);
-        input.set_max(u32::MAX as f64);
-    }
-    input.set_step(1.0);
-    input.set_value_no_signal(value as f64);
-    input.set_h_size_flags(SizeFlags::EXPAND_FILL);
-    input.connect(
-        "value_changed",
-        &Callable::from_object_method(inspector, "set_integer").bind(&[Variant::from(field)]),
+    add_spin_row(
+        grid,
+        title,
+        value as f64,
+        integer_options(signed),
+        inspector,
+        "set_integer",
+        field,
     );
-    grid.add_child(&input);
 }
 
-fn make_number_input(value: f32, field: u32, inspector: &Gd<LightInspector>) -> Gd<SpinBox> {
-    let mut input = SpinBox::new_alloc();
-    input.set_min(-1_000_000_000.0);
-    input.set_max(1_000_000_000.0);
+fn number_options(field: u32) -> NumberInputOptions {
+    let mut options = NumberInputOptions::new(-1_000_000_000.0, 1_000_000_000.0, 0.0001);
     if (FIELD_ROTATION_START..FIELD_ROTATION_START + 3).contains(&field) {
-        input.set_tooltip_text("SR2 Euler angle in radians (YXZ)");
+        options.tooltip = Some("SR2 Euler angle in radians (YXZ)");
     } else if field == FIELD_INNER_CONE_HALF_ANGLE || field == FIELD_OUTER_CONE_HALF_ANGLE {
-        input.set_min(0.0);
-        input.set_max(PI as f64);
-        input.set_tooltip_text("Half-angle in radians (0 to PI)");
+        options.min = 0.0;
+        options.max = PI as f64;
+        options.tooltip = Some("Half-angle in radians (0 to PI)");
     }
-    input.set_step(0.0001);
-    input.set_value_no_signal(value as f64);
-    input.set_h_size_flags(SizeFlags::EXPAND_FILL);
-    input.connect(
-        "value_changed",
-        &Callable::from_object_method(inspector, "set_number").bind(&[Variant::from(field)]),
-    );
-    input
+    options
+}
+
+fn integer_options(signed: bool) -> NumberInputOptions {
+    if signed {
+        NumberInputOptions::new(i32::MIN as f64, i32::MAX as f64, 1.0)
+    } else {
+        NumberInputOptions::new(0.0, u32::MAX as f64, 1.0)
+    }
 }
 
 fn add_vector3_row(
@@ -710,55 +684,15 @@ fn add_vector3_row(
     start_field: u32,
     inspector: &Gd<LightInspector>,
 ) {
-    let mut title_label = Label::new_alloc();
-    title_label.set_text(title);
-    grid.add_child(&title_label);
-
-    let mut axes = GridContainer::new_alloc();
-    axes.set_name(title);
-    axes.set_columns(2);
-    axes.set_h_size_flags(SizeFlags::EXPAND_FILL);
-    let axis_names = ["X", "Y", "Z"];
-    for (i, value) in values.iter().enumerate() {
-        let mut axis_label = Label::new_alloc();
-        axis_label.set_text(axis_names[i]);
-        axes.add_child(&axis_label);
-        axes.add_child(&make_number_input(
-            *value,
-            start_field + i as u32,
-            inspector,
-        ));
-    }
-    grid.add_child(&axes);
-}
-
-fn rotation_to_euler(rotation: [f32; 9]) -> [f32; 3] {
-    // Keep the stored SR2 rows intact; converting through Godot vectors would flip X.
-    let basis = Basis {
-        rows: [
-            Vector3::new(rotation[0], rotation[1], rotation[2]),
-            Vector3::new(rotation[3], rotation[4], rotation[5]),
-            Vector3::new(rotation[6], rotation[7], rotation[8]),
-        ],
-    };
-    if !basis.is_finite() {
-        return [0.0; 3];
-    }
-    let euler = basis.orthonormalized().get_euler_with(EulerOrder::YXZ);
-    if euler.is_finite() {
-        [euler.x, euler.y, euler.z]
-    } else {
-        [0.0; 3]
-    }
-}
-
-fn rotation_from_euler(euler: [f32; 3]) -> [f32; 9] {
-    let basis = Basis::from_euler(EulerOrder::YXZ, Vector3::new(euler[0], euler[1], euler[2]));
-    let rows = basis.rows;
-    [
-        rows[0].x, rows[0].y, rows[0].z, rows[1].x, rows[1].y, rows[1].z, rows[2].x, rows[2].y,
-        rows[2].z,
-    ]
+    add_shared_vector3_row(
+        grid,
+        title,
+        values,
+        start_field,
+        number_options(start_field),
+        inspector,
+        "set_number",
+    );
 }
 
 fn validate_number(field: u32, value: f32) -> Result<(), &'static str> {

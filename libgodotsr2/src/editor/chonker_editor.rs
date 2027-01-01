@@ -25,16 +25,16 @@ use super::{
     viewport_ui_root::ViewportUiRoot, CameraRigOrbit, Gizmo3D, GizmoDragResult, GizmoMode,
     SceneGrid, ViewportCameraPanel,
 };
-use super::{RenderLayer, SceneAxisLines, ViewportVisibilityPanel};
+use super::{SceneAxisLines, ViewportVisibilityPanel};
 use crate::sr2_godot::{
-    Chunk, Sr2Light, Sr2LightData, Sr2Object, LIGHT_PICK_COLLISION_LAYER,
-    OBJECT_PICK_COLLISION_LAYER,
+    Chunk, LightId, LightParamsClipboard, RenderLayer, Sr2Light, Sr2LightData, Sr2Object,
+    LIGHT_PICK_COLLISION_LAYER, OBJECT_PICK_COLLISION_LAYER,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectionTarget {
     Object(usize),
-    Light(usize),
+    Light(LightId),
     Material(usize),
 }
 
@@ -61,9 +61,8 @@ const VIEWPORT_ADD_LIGHT_ID: i32 = 0;
 #[class(base=Node)]
 pub struct ChonkerEditor {
     edited_chunk: Option<Gd<Chunk>>,
-    edited_chunk_path: Option<PathBuf>,
     selected: Option<SelectionTarget>,
-    light_clipboard: Option<Sr2LightData>,
+    light_clipboard: Option<LightParamsClipboard>,
     bbox_object: Option<usize>,
     hovered: Option<SelectionTarget>,
 
@@ -85,7 +84,6 @@ pub struct ChonkerEditor {
     object_browser: Option<Gd<ObjectBrowser>>,
     light_browser: Option<Gd<LightBrowser>>,
     ui_inspector: Gd<UiInspector>,
-    ui_inspector_content: Option<Gd<Control>>,
 
     viewport_margin: Gd<MarginContainer>,
     viewport_cont: Gd<SubViewportContainer>,
@@ -101,7 +99,6 @@ impl INode for ChonkerEditor {
     fn init(base: Base<Self::Base>) -> Self {
         Self {
             edited_chunk: None,
-            edited_chunk_path: None,
             selected: None,
             light_clipboard: None,
             bbox_object: None,
@@ -125,7 +122,6 @@ impl INode for ChonkerEditor {
             object_browser: None,
             light_browser: None,
             ui_inspector: UiInspector::new_alloc(),
-            ui_inspector_content: None,
 
             viewport_margin: MarginContainer::new_alloc(),
             viewport_cont: SubViewportContainer::new_alloc(),
@@ -354,11 +350,14 @@ impl ChonkerEditor {
         };
         let position = self.scn_camera.get_global_position();
         let added = chunk.bind_mut().add_light(Sr2LightData::new(position));
-        let Some(index) = added else {
-            godot_warn!("Could not add light");
-            return;
+        let id = match added {
+            Ok(id) => id,
+            Err(error) => {
+                godot_warn!("Could not add light: {error}");
+                return;
+            }
         };
-        self.inspect_light_from_viewport(index as u32);
+        self.inspect_light_from_viewport(id);
     }
 
     #[func]
@@ -393,7 +392,7 @@ impl ChonkerEditor {
         };
         let object = {
             let chunk = chunk.bind();
-            chunk.objects.get(index as usize).cloned()
+            chunk.objects().get(index as usize).cloned()
         };
         let Some(object) = object else {
             godot_warn!("Invalid object index: {index}");
@@ -422,7 +421,7 @@ impl ChonkerEditor {
         }
         match self.pick_target(position) {
             Some(SelectionTarget::Object(index)) => self.inspect_object_from_viewport(index as u32),
-            Some(SelectionTarget::Light(index)) => self.inspect_light_from_viewport(index as u32),
+            Some(SelectionTarget::Light(id)) => self.inspect_light_from_viewport(id),
             Some(SelectionTarget::Material(index)) => self.inspect_material(index as u32),
             None => {
                 self.set_hovered(None);
@@ -462,7 +461,7 @@ impl ChonkerEditor {
                 if new_position.distance_to(original_position) <= f32::EPSILON {
                     return;
                 }
-                let Some(SelectionTarget::Light(index)) = self.selected else {
+                let Some(SelectionTarget::Light(id)) = self.selected else {
                     self.scn_gizmo
                         .bind_mut()
                         .restore_position(original_position);
@@ -474,14 +473,14 @@ impl ChonkerEditor {
                         .restore_position(original_position);
                     return;
                 };
-                if !chunk.bind_mut().move_light(index, new_position) {
+                if let Err(error) = chunk.bind_mut().move_light(id, new_position) {
                     self.scn_gizmo
                         .bind_mut()
                         .restore_position(original_position);
-                    godot_warn!("Could not move light {index}");
+                    godot_warn!("Could not move light {id}: {error}");
                     return;
                 }
-                self.refresh_light_inspector(index);
+                self.refresh_light_inspector(id);
             }
             GizmoDragResult::Rotate {
                 original_data,
@@ -494,7 +493,7 @@ impl ChonkerEditor {
                 if unchanged {
                     return;
                 }
-                let Some(SelectionTarget::Light(index)) = self.selected else {
+                let Some(SelectionTarget::Light(id)) = self.selected else {
                     self.scn_gizmo.bind_mut().restore_data(&original_data);
                     return;
                 };
@@ -502,12 +501,16 @@ impl ChonkerEditor {
                     self.scn_gizmo.bind_mut().restore_data(&original_data);
                     return;
                 };
-                if !chunk.bind_mut().update_light_rotation(index, new_data) {
+                let direction = [new_data.unk_0x30, new_data.unk_0x34, new_data.unk_0x38];
+                if let Err(error) = chunk
+                    .bind_mut()
+                    .rotate_light(id, new_data.rotation, direction)
+                {
                     self.scn_gizmo.bind_mut().restore_data(&original_data);
-                    godot_warn!("Could not rotate light {index}");
+                    godot_warn!("Could not rotate light {id}: {error}");
                     return;
                 }
-                self.refresh_light_inspector(index);
+                self.refresh_light_inspector(id);
             }
         }
     }
@@ -532,38 +535,38 @@ impl ChonkerEditor {
 
     fn duplicate_selected_light(&mut self) {
         self.scn_gizmo.bind_mut().cancel_drag();
-        let Some(SelectionTarget::Light(index)) = self.selected else {
+        let Some(SelectionTarget::Light(id)) = self.selected else {
             return;
         };
         let Some(mut chunk) = self.edited_chunk.clone() else {
             return;
         };
-        let Some(new_index) = chunk.bind_mut().duplicate_light(index) else {
-            godot_warn!("Could not duplicate light {index}");
-            return;
+        let new_id = match chunk.bind_mut().duplicate_light(id) {
+            Ok(id) => id,
+            Err(error) => {
+                godot_warn!("Could not duplicate light {id}: {error}");
+                return;
+            }
         };
         self.set_hovered(None);
-        self.inspect_light_from_viewport(new_index as u32);
+        self.inspect_light_from_viewport(new_id);
     }
 
     #[func]
     fn copy_light_params(&mut self) {
-        let Some(SelectionTarget::Light(index)) = self.selected else {
+        let Some(SelectionTarget::Light(id)) = self.selected else {
             return;
         };
         let Some(chunk) = self.edited_chunk.clone() else {
             return;
         };
-        let Some(data) = chunk.bind().light_data(index) else {
-            return;
-        };
-        self.light_clipboard = Some(data);
+        self.light_clipboard = chunk.bind().copy_light_params(id);
     }
 
     #[func]
     fn paste_light_params(&mut self) {
         self.scn_gizmo.bind_mut().cancel_drag();
-        let Some(SelectionTarget::Light(index)) = self.selected else {
+        let Some(SelectionTarget::Light(id)) = self.selected else {
             return;
         };
         let Some(source) = self.light_clipboard.clone() else {
@@ -572,67 +575,76 @@ impl ChonkerEditor {
         let Some(mut chunk) = self.edited_chunk.clone() else {
             return;
         };
-        if !chunk.bind_mut().paste_light_params(&source, index) {
-            godot_warn!("Could not paste light params onto light {index}");
+        if let Err(error) = chunk.bind_mut().paste_light_params(&source, id) {
+            godot_warn!("Could not paste light params onto light {id}: {error}");
             return;
         }
-        self.refresh_light_inspector(index);
+        self.refresh_light_inspector(id);
     }
 
     fn delete_selected_light(&mut self) {
         self.scn_gizmo.bind_mut().cancel_drag();
-        let Some(SelectionTarget::Light(index)) = self.selected else {
+        let Some(SelectionTarget::Light(id)) = self.selected else {
             return;
         };
         let Some(mut chunk) = self.edited_chunk.clone() else {
             return;
         };
-        let valid = chunk.bind().lights.get(index).is_some();
-        if !valid {
+        if chunk.bind().light_by_id(id).is_none() {
             return;
         }
-
+        if let Err(error) = chunk.bind_mut().delete_light(id) {
+            godot_warn!("Could not delete light {id}: {error}");
+            return;
+        }
         self.set_hovered(None);
         self.deselect();
-        if !chunk.bind_mut().delete_light(index) {
-            godot_warn!("Could not delete light {index}");
-        }
     }
 
     #[func]
     fn inspect_light(&mut self, index: u32) {
-        self.inspect_light_impl(index, true);
-    }
-
-    fn inspect_light_from_viewport(&mut self, index: u32) {
-        self.inspect_light_impl(index, false);
-    }
-
-    fn inspect_light_impl(&mut self, index: u32, focus_camera: bool) {
-        let Some(chunk) = self.edited_chunk.clone() else {
-            return;
-        };
-        let light = {
-            let chunk = chunk.bind();
-            chunk.lights.get(index as usize).cloned()
-        };
-        let Some(light) = light else {
+        let id = self
+            .edited_chunk
+            .as_ref()
+            .and_then(|chunk| chunk.bind().light_id_at(index as usize));
+        let Some(id) = id else {
             godot_warn!("Invalid light index: {index}");
             return;
         };
+        self.inspect_light_impl(id, true);
+    }
+
+    #[func]
+    fn inspect_light_id(&mut self, id: i64) {
+        self.inspect_light_impl(id as LightId, true);
+    }
+
+    fn inspect_light_from_viewport(&mut self, id: LightId) {
+        self.inspect_light_impl(id, false);
+    }
+
+    fn inspect_light_impl(&mut self, id: LightId, focus_camera: bool) {
+        let Some(chunk) = self.edited_chunk.clone() else {
+            return;
+        };
+        let light = chunk.bind().light_by_id(id);
+        let Some(light) = light else {
+            godot_warn!("Invalid light ID: {id}");
+            return;
+        };
         self.scn_gizmo.bind_mut().cancel_drag();
-        self.set_light_inspector(chunk.clone(), index as usize);
+        self.set_light_inspector(chunk.clone(), id);
         let center = light.bind().focus_position();
-        self.select(SelectionTarget::Light(index as usize));
+        self.select(SelectionTarget::Light(id));
         if focus_camera {
             self.scn_camera.set_global_position(center);
         }
     }
 
     #[func]
-    fn on_light_parent_changed(&mut self, index: u32) {
+    fn on_light_parent_changed(&mut self, id: i64) {
         self.update_selection_bbox();
-        self.refresh_light_inspector(index as usize);
+        self.refresh_light_inspector(id as LightId);
     }
 
     #[func]
@@ -653,12 +665,11 @@ impl ChonkerEditor {
             let chunk = chunk.bind();
             match target {
                 SelectionTarget::Object(index) => chunk
-                    .objects
+                    .objects()
                     .get(index)
                     .map(|object| object.bind().focus_position()),
-                SelectionTarget::Light(index) => chunk
-                    .lights
-                    .get(index)
+                SelectionTarget::Light(id) => chunk
+                    .light_by_id(id)
                     .map(|light| light.bind().focus_position()),
                 SelectionTarget::Material(_) => None,
             }
@@ -670,27 +681,24 @@ impl ChonkerEditor {
 
     fn update_gizmo_target(&mut self) {
         let target = match self.selected {
-            Some(SelectionTarget::Light(index)) => self.edited_chunk.clone().and_then(|chunk| {
-                let light = {
-                    let chunk = chunk.bind();
-                    chunk.lights.get(index).cloned()
-                };
-                light
-            }),
+            Some(SelectionTarget::Light(id)) => self
+                .edited_chunk
+                .clone()
+                .and_then(|chunk| chunk.bind().light_by_id(id)),
             _ => None,
         };
         self.scn_gizmo.bind_mut().set_target(target);
     }
 
-    fn refresh_light_inspector(&mut self, index: usize) {
+    fn refresh_light_inspector(&mut self, id: LightId) {
         let Some(chunk) = self.edited_chunk.clone() else {
             return;
         };
-        self.set_light_inspector(chunk, index);
+        self.set_light_inspector(chunk, id);
     }
 
-    fn set_light_inspector(&mut self, chunk: Gd<Chunk>, index: usize) {
-        let mut inspector = LightInspector::new(chunk, index);
+    fn set_light_inspector(&mut self, chunk: Gd<Chunk>, id: LightId) {
+        let mut inspector = LightInspector::new(chunk, id);
         inspector.connect(
             "edit_started",
             &Callable::from_object_method(&self.to_gd(), "on_light_edit_started"),
@@ -804,17 +812,16 @@ impl ChonkerEditor {
     fn selection_bbox_target(&self) -> Option<usize> {
         match self.selected {
             Some(SelectionTarget::Object(index)) => Some(index),
-            Some(SelectionTarget::Light(index)) => {
+            Some(SelectionTarget::Light(id)) => {
                 let chunk = self.edited_chunk.clone()?;
                 let parent = {
                     let chunk = chunk.bind();
                     chunk
-                        .lights
-                        .get(index)
+                        .light_by_id(id)
                         .map(|light| light.bind().parent_object_idx())
                 }?;
                 let index = usize::try_from(parent).ok()?;
-                if chunk.bind().objects.get(index).is_some() {
+                if chunk.bind().objects().get(index).is_some() {
                     Some(index)
                 } else {
                     None
@@ -828,7 +835,7 @@ impl ChonkerEditor {
         let chunk = self.edited_chunk.clone()?;
         let object = {
             let chunk = chunk.bind();
-            chunk.objects.get(index).cloned()
+            chunk.objects().get(index).cloned()
         };
         object
     }
@@ -889,7 +896,7 @@ impl ChonkerEditor {
             let chunk = self.edited_chunk.clone()?;
             let chunk = chunk.bind();
             match target {
-                SelectionTarget::Object(index) => chunk.objects.get(index).map(|object| {
+                SelectionTarget::Object(index) => chunk.objects().get(index).map(|object| {
                     let object = object.bind();
                     let name = object.name();
                     if name.is_empty() {
@@ -898,10 +905,11 @@ impl ChonkerEditor {
                         name.to_string()
                     }
                 }),
-                SelectionTarget::Light(index) => chunk.lights.get(index).map(|light| {
+                SelectionTarget::Light(id) => chunk.light_by_id(id).map(|light| {
                     let light = light.bind();
                     let name = light.name();
                     if name.is_empty() {
+                        let index = chunk.light_index(id).unwrap_or(0);
                         format!("Light {index}")
                     } else {
                         name.to_string()
@@ -928,16 +936,16 @@ impl ChonkerEditor {
             SelectionTarget::Object(index) => {
                 let object = {
                     let chunk = chunk.bind();
-                    chunk.objects.get(index).cloned()
+                    chunk.objects().get(index).cloned()
                 };
                 if let Some(mut object) = object {
                     object.bind_mut().set_selected(selected);
                 }
             }
-            SelectionTarget::Light(index) => {
+            SelectionTarget::Light(id) => {
                 let light = {
                     let chunk = chunk.bind();
-                    chunk.lights.get(index).cloned()
+                    chunk.light_by_id(id)
                 };
                 if let Some(mut light) = light {
                     light.bind_mut().set_selected(selected);
@@ -955,16 +963,16 @@ impl ChonkerEditor {
             SelectionTarget::Object(index) => {
                 let object = {
                     let chunk = chunk.bind();
-                    chunk.objects.get(index).cloned()
+                    chunk.objects().get(index).cloned()
                 };
                 if let Some(mut object) = object {
                     object.bind_mut().set_hovered(hovered);
                 }
             }
-            SelectionTarget::Light(index) => {
+            SelectionTarget::Light(id) => {
                 let light = {
                     let chunk = chunk.bind();
-                    chunk.lights.get(index).cloned()
+                    chunk.light_by_id(id)
                 };
                 if let Some(mut light) = light {
                     light.bind_mut().set_hovered(hovered);
@@ -996,7 +1004,7 @@ impl ChonkerEditor {
         }
         if let Some(mut browser) = self.light_browser.clone() {
             match target {
-                SelectionTarget::Light(index) => browser.bind_mut().select(index),
+                SelectionTarget::Light(id) => browser.bind_mut().select(id),
                 _ => browser.bind_mut().clear_selection(),
             }
         }
@@ -1016,12 +1024,12 @@ impl ChonkerEditor {
         query.set_from(from);
         query.set_to(to);
         let mut pick_mask = OBJECT_PICK_COLLISION_LAYER | LIGHT_PICK_COLLISION_LAYER;
-        if !camera.get_cull_mask_value(RenderLayer::Common as i32)
-            && !camera.get_cull_mask_value(RenderLayer::Unknown as i32)
+        if !camera.get_cull_mask_value(RenderLayer::Common.layer_number() as i32)
+            && !camera.get_cull_mask_value(RenderLayer::Unknown.layer_number() as i32)
         {
             pick_mask &= !OBJECT_PICK_COLLISION_LAYER;
         }
-        if !camera.get_cull_mask_value(RenderLayer::Lights as i32) {
+        if !camera.get_cull_mask_value(RenderLayer::Lights.layer_number() as i32) {
             pick_mask &= !LIGHT_PICK_COLLISION_LAYER;
         }
         if pick_mask == 0 {
@@ -1034,9 +1042,9 @@ impl ChonkerEditor {
         let max_hits = {
             let chunk = chunk.bind();
             chunk
-                .objects
+                .objects()
                 .len()
-                .saturating_add(chunk.lights.len())
+                .saturating_add(chunk.lights().len())
                 .saturating_add(1)
         };
         let mut excluded = Array::<Rid>::new();
@@ -1078,7 +1086,7 @@ impl ChonkerEditor {
                 let index = {
                     let chunk = chunk.bind();
                     chunk
-                        .objects
+                        .objects()
                         .iter()
                         .position(|candidate| candidate.instance_id() == id)
                 };
@@ -1086,16 +1094,9 @@ impl ChonkerEditor {
                 return index.filter(|_| visible).map(SelectionTarget::Object);
             }
             if let Ok(light) = current.clone().try_cast::<Sr2Light>() {
-                let id = light.instance_id();
-                let index = {
-                    let chunk = chunk.bind();
-                    chunk
-                        .lights
-                        .iter()
-                        .position(|candidate| candidate.instance_id() == id)
-                };
+                let id = light.bind().id();
                 let visible = light.bind().is_selectable_visible(cull_mask);
-                return index.filter(|_| visible).map(SelectionTarget::Light);
+                return visible.then_some(SelectionTarget::Light(id));
             }
             node = current.get_parent();
         }
@@ -1398,7 +1399,11 @@ impl ChonkerEditor {
             DocumentAction::Open(path) => self.open_chunk(path),
             DocumentAction::Quit => self.quit_application_now(),
             DocumentAction::Reload => {
-                let Some(path) = self.edited_chunk_path.clone() else {
+                let Some(path) = self
+                    .edited_chunk
+                    .as_ref()
+                    .map(|chunk| chunk.bind().source_path().to_path_buf())
+                else {
                     return;
                 };
                 self.open_chunk(path.to_string_lossy().into_owned());
@@ -1412,7 +1417,11 @@ impl ChonkerEditor {
 
     fn show_open_dialog(&mut self) {
         let mut dialog = self.open_dialog.clone();
-        if let Some(path) = &self.edited_chunk_path {
+        if let Some(path) = self
+            .edited_chunk
+            .as_ref()
+            .map(|chunk| chunk.bind().source_path().to_path_buf())
+        {
             let current_path = path.to_string_lossy().to_string();
             dialog.set_current_path(current_path.as_str());
         }
@@ -1425,7 +1434,11 @@ impl ChonkerEditor {
             return;
         }
         let mut dialog = self.save_dialog.clone();
-        if let Some(path) = &self.edited_chunk_path {
+        if let Some(path) = self
+            .edited_chunk
+            .as_ref()
+            .map(|chunk| chunk.bind().source_path().to_path_buf())
+        {
             let current_path = path.to_string_lossy().to_string();
             dialog.set_current_path(current_path.as_str());
         } else {
@@ -1443,7 +1456,6 @@ impl ChonkerEditor {
         };
         let path = PathBuf::from(filepath);
         chunk.bind_mut().save(path)?;
-        self.edited_chunk_path = Some(chunk.bind().source_path().to_path_buf());
         self.update_file_menu();
         Ok(())
     }
@@ -1472,7 +1484,6 @@ impl ChonkerEditor {
             old_chunk.queue_free();
             self.edited_chunk = None;
         }
-        self.edited_chunk_path = None;
         self.update_file_menu();
     }
 
@@ -1488,7 +1499,6 @@ impl ChonkerEditor {
 
     fn load_chunk(&mut self, filepath: String) -> Result<(), v_types::VolitionError> {
         let mut chunk = Chunk::new(&filepath)?;
-        let source_path = chunk.bind().source_path().to_path_buf();
         chunk.connect(
             "document_changed",
             &Callable::from_object_method(&self.to_gd(), "on_chunk_changed"),
@@ -1510,7 +1520,7 @@ impl ChonkerEditor {
         let mut light_browser = LightBrowser::new(chunk.clone());
         light_browser.connect(
             "selected",
-            &Callable::from_object_method(&self.to_gd(), "inspect_light"),
+            &Callable::from_object_method(&self.to_gd(), "inspect_light_id"),
         );
         self.material_browser = Some(mat_browser.clone());
         self.object_browser = Some(object_browser.clone());
@@ -1523,7 +1533,6 @@ impl ChonkerEditor {
         }
         let center = chunk.bind().bounds_center();
         self.edited_chunk = Some(chunk);
-        self.edited_chunk_path = Some(source_path);
 
         self.scn_camera.set_global_position(center);
         self.update_file_menu();

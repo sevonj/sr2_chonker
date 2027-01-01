@@ -11,10 +11,10 @@ use godot::prelude::*;
 use godot::classes::{Material, MeshInstance3D};
 use v_types::{util::read_u32_le, Vector, VolitionError};
 
-use crate::editor::RenderLayer;
+use super::RenderLayer;
 
 use super::aabb::build_bbox_mesh;
-use super::{selectable_visibility, sr2_aabb_to_godot, Sr2MeshInstance};
+use super::{sr2_aabb_to_godot, Sr2MeshInstance};
 
 const OBJECT_RECORD_SIZE: usize = 0x50;
 
@@ -103,21 +103,7 @@ impl Sr2Object {
     }
 
     pub fn is_selectable_visible(&self, camera_mask: u32) -> bool {
-        let mesh = self.mesh_inst.clone();
-        if !mesh.is_visible_in_tree() {
-            return false;
-        }
-        let mesh = mesh.bind();
-        [mesh.submeshinst_a.clone(), mesh.submeshinst_b.clone()]
-            .into_iter()
-            .flatten()
-            .any(|instance| {
-                selectable_visibility(
-                    instance.is_visible_in_tree(),
-                    instance.get_layer_mask(),
-                    camera_mask,
-                )
-            })
+        self.mesh_inst.bind().is_selectable_visible(camera_mask)
     }
 
     pub fn set_selected(&mut self, selected: bool) {

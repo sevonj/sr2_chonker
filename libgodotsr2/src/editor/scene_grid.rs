@@ -10,7 +10,7 @@ use godot::prelude::*;
 
 use godot::classes::{IMeshInstance3D, Material, MeshInstance3D, PlaneMesh};
 
-use super::RenderLayer;
+use crate::sr2_godot::RenderLayer;
 
 /// Renders a grid at scene floor
 #[derive(Debug, GodotClass)]

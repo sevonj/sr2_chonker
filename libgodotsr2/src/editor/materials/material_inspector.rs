@@ -56,7 +56,7 @@ impl IMarginContainer for MaterialInspector {
 
 impl MaterialInspector {
     pub fn new(chunk: Gd<Chunk>, mat_index: usize) -> Result<Gd<Self>, VolitionError> {
-        let material = material_at(&chunk.bind().geometry, mat_index)?;
+        let material = material_at(&chunk.bind().geometry(), mat_index)?;
 
         let ui_mat_checksum =
             UiTextField::new_read_only("Material:", format!("{:#10X}", material.id).as_str());
@@ -93,7 +93,7 @@ impl MaterialInspector {
         ui_textures.set_name("ui_textures");
         ui_textures.set_h_size_flags(SizeFlags::EXPAND_FILL);
 
-        let mat = match material_at(&self.chunk.bind().geometry, self.mat_index) {
+        let mat = match material_at(&self.chunk.bind().geometry(), self.mat_index) {
             Ok(mat) => mat,
             Err(error) => {
                 godot_error!("{error}");
@@ -102,7 +102,7 @@ impl MaterialInspector {
         };
 
         for (idx, tex) in mat.textures.iter().enumerate() {
-            match UiTextureEntry::new(idx, tex, &self.chunk.bind().geometry) {
+            match UiTextureEntry::new(idx, tex, &self.chunk.bind().geometry()) {
                 Ok(Some(entry)) => ui_textures.add_child(&entry),
                 Ok(None) => {}
                 Err(error) => {

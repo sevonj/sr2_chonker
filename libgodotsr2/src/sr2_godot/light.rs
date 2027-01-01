@@ -15,9 +15,10 @@ use godot::classes::{
 };
 use std::f32::consts::{PI, TAU};
 
-use crate::editor::RenderLayer;
+use super::RenderLayer;
 
-use super::{godot_vec_to_sr2, selectable_visibility, sr2_vec_to_godot};
+use super::light_model::{LightId, Sr2LightData};
+use super::{selectable_visibility, sr2_vec_to_godot};
 
 pub const LIGHT_PICK_COLLISION_LAYER: u32 = 1 << 21;
 const LIGHT_PICK_RADIUS: f32 = 1.0;
@@ -27,52 +28,10 @@ const LIGHT_CONE_ARROW_LENGTH: f32 = 1.0;
 const LIGHT_CONE_ARROW_HEAD_LENGTH: f32 = 0.25;
 const LIGHT_CONE_ARROW_HEAD_WIDTH: f32 = 0.15;
 
-#[derive(Debug, Clone)]
-pub struct Sr2LightData {
-    pub data: v_types::Light,
-    pub name: String,
-    pub brightness_keyframes: Vec<f32>,
-    pub unkshorts: Vec<u16>,
-    pub num_unkshorts_neg: bool,
-    pub included_in_unknown_array: bool,
-}
-
-impl Sr2LightData {
-    pub fn new(position: Vector3) -> Self {
-        let direction = godot_vec_to_sr2(&Vector3::DOWN);
-        Self {
-            data: v_types::Light {
-                flags: v_types::Light::FLAG_LIGHT_WORLD
-                    | v_types::Light::FLAG_LIGHT_CHARACTERS
-                    | v_types::Light::FLAG_CAST_WORLD_SHADOWS
-                    | v_types::Light::FLAG_CAST_CHARACTER_SHADOWS
-                    | v_types::Light::FLAG_0X80,
-                color: v_types::Vector::ONE,
-                ptr_0x24: -1,
-                ptr_0x2c: -1,
-                unk_0x30: direction.x,
-                unk_0x34: direction.y,
-                unk_0x38: direction.z,
-                position: godot_vec_to_sr2(&position),
-                rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-                inner_radius: 1.0,
-                outer_radius: 5.0,
-                ptr_0x80: -1,
-                parent_object_idx: -1,
-                ..Default::default()
-            },
-            name: "New light".to_string(),
-            brightness_keyframes: Vec::new(),
-            unkshorts: Vec::new(),
-            num_unkshorts_neg: false,
-            included_in_unknown_array: false,
-        }
-    }
-}
-
 #[derive(Debug, GodotClass)]
 #[class(no_init, base=Node3D)]
 pub struct Sr2Light {
+    id: LightId,
     name: String,
     parent_object_idx: i32,
     data: v_types::Light,
@@ -111,7 +70,19 @@ impl INode3D for Sr2Light {
     }
 }
 
+#[godot_api]
 impl Sr2Light {
+    #[func]
+    fn get_light_id(&self) -> i64 {
+        self.id as i64
+    }
+}
+
+impl Sr2Light {
+    pub fn id(&self) -> LightId {
+        self.id
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -120,7 +91,7 @@ impl Sr2Light {
         self.parent_object_idx
     }
 
-    pub fn data(&self) -> &v_types::Light {
+    pub(crate) fn data(&self) -> &v_types::Light {
         &self.data
     }
 
@@ -133,7 +104,7 @@ impl Sr2Light {
         )
     }
 
-    pub fn preview_data(&mut self, data: &v_types::Light) {
+    pub(crate) fn preview_data(&mut self, data: &v_types::Light) {
         self.update_visualization(data);
     }
 
@@ -164,7 +135,7 @@ impl Sr2Light {
         sprite.set_material_overlay(overlay.as_ref());
     }
 
-    pub fn apply_data(&mut self, data: &Sr2LightData) {
+    pub(crate) fn apply_data(&mut self, data: &Sr2LightData) {
         self.name = data.name.clone();
         self.parent_object_idx = data.data.parent_object_idx;
         self.data = data.data.clone();
@@ -184,7 +155,12 @@ impl Sr2Light {
         self.update_visualization(&data);
     }
 
-    pub fn from_sr2(data: &v_types::Light, name: &str, texture: &Gd<Texture2D>) -> Gd<Self> {
+    pub fn from_sr2(
+        id: LightId,
+        data: &v_types::Light,
+        name: &str,
+        texture: &Gd<Texture2D>,
+    ) -> Gd<Self> {
         let mut sprite = Sprite3D::new_alloc();
         sprite.set_name("sprite");
         sprite.set_texture(texture);
@@ -221,6 +197,7 @@ impl Sr2Light {
         omni.set_visible(omni_enabled);
 
         let mut this = Gd::from_init_fn(|base| Self {
+            id,
             name: name.to_string(),
             parent_object_idx: data.parent_object_idx,
             data: data.clone(),
@@ -472,218 +449,5 @@ impl Sr2Light {
         body.set_collision_mask(0);
         body.add_child(&collision);
         self.base_mut().add_child(&body);
-    }
-}
-
-/// Converts parent-frame basis rows and spotlight direction to another parent frame.
-pub fn transform_light_data_to_parent(
-    data: &v_types::Light,
-    relative_basis: Basis,
-) -> Option<v_types::Light> {
-    if !relative_basis.is_finite() {
-        return None;
-    }
-    let mut transformed = data.clone();
-
-    for row in 0..3 {
-        let source = v_types::Vector {
-            x: data.rotation[row * 3],
-            y: data.rotation[row * 3 + 1],
-            z: data.rotation[row * 3 + 2],
-        };
-        let vector = transform_parent_vector(&source, relative_basis)?;
-        transformed.rotation[row * 3] = vector.x;
-        transformed.rotation[row * 3 + 1] = vector.y;
-        transformed.rotation[row * 3 + 2] = vector.z;
-    }
-
-    let direction = v_types::Vector {
-        x: data.unk_0x30,
-        y: data.unk_0x34,
-        z: data.unk_0x38,
-    };
-    let direction = transform_parent_vector(&direction, relative_basis)?;
-    transformed.unk_0x30 = direction.x;
-    transformed.unk_0x34 = direction.y;
-    transformed.unk_0x38 = direction.z;
-    Some(transformed)
-}
-
-fn transform_parent_vector(vector: &v_types::Vector, basis: Basis) -> Option<v_types::Vector> {
-    let transformed = basis * sr2_vec_to_godot(vector);
-    if !transformed.is_finite() {
-        return None;
-    }
-    Some(godot_vec_to_sr2(&transformed))
-}
-
-/// Rotates the stored basis rows and spotlight direction in the light's parent frame.
-pub fn rotate_light_data(
-    data: &v_types::Light,
-    axis_parent: Vector3,
-    angle: f32,
-) -> Option<v_types::Light> {
-    if !axis_parent.is_finite()
-        || !angle.is_finite()
-        || axis_parent.length_squared() <= f32::EPSILON
-    {
-        return None;
-    }
-    let axis = axis_parent.normalized();
-    let mut rotated = data.clone();
-
-    for row in 0..3 {
-        let source = v_types::Vector {
-            x: data.rotation[row * 3],
-            y: data.rotation[row * 3 + 1],
-            z: data.rotation[row * 3 + 2],
-        };
-        let vector = sr2_vec_to_godot(&source).rotated(axis, angle);
-        if !vector.is_finite() {
-            return None;
-        }
-        let vector = godot_vec_to_sr2(&vector);
-        rotated.rotation[row * 3] = vector.x;
-        rotated.rotation[row * 3 + 1] = vector.y;
-        rotated.rotation[row * 3 + 2] = vector.z;
-    }
-
-    let direction = sr2_vec_to_godot(&v_types::Vector {
-        x: data.unk_0x30,
-        y: data.unk_0x34,
-        z: data.unk_0x38,
-    })
-    .rotated(axis, angle);
-    if !direction.is_finite() {
-        return None;
-    }
-    let direction = godot_vec_to_sr2(&direction);
-    rotated.unk_0x30 = direction.x;
-    rotated.unk_0x34 = direction.y;
-    rotated.unk_0x38 = direction.z;
-    Some(rotated)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::f32::consts::FRAC_PI_2;
-
-    fn assert_vector(actual: v_types::Vector, expected: [f32; 3]) {
-        const EPSILON: f32 = 1e-5;
-        assert!(
-            (actual.x - expected[0]).abs() < EPSILON,
-            "x: {} != {}",
-            actual.x,
-            expected[0]
-        );
-        assert!(
-            (actual.y - expected[1]).abs() < EPSILON,
-            "y: {} != {}",
-            actual.y,
-            expected[1]
-        );
-        assert!(
-            (actual.z - expected[2]).abs() < EPSILON,
-            "z: {} != {}",
-            actual.z,
-            expected[2]
-        );
-    }
-
-    fn row(light: &v_types::Light, index: usize) -> v_types::Vector {
-        v_types::Vector {
-            x: light.rotation[index * 3],
-            y: light.rotation[index * 3 + 1],
-            z: light.rotation[index * 3 + 2],
-        }
-    }
-
-    fn direction(light: &v_types::Light) -> v_types::Vector {
-        v_types::Vector {
-            x: light.unk_0x30,
-            y: light.unk_0x34,
-            z: light.unk_0x38,
-        }
-    }
-
-    fn identity_light() -> v_types::Light {
-        v_types::Light {
-            rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-            // Godot +X in SR2 coordinates.
-            unk_0x30: -1.0,
-            unk_0x34: 0.0,
-            unk_0x38: 0.0,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn sr2_godot_vector_round_trip() {
-        let sr2 = v_types::Vector {
-            x: 1.0,
-            y: 2.0,
-            z: 3.0,
-        };
-        let godot = sr2_vec_to_godot(&sr2);
-        assert_eq!(godot, Vector3::new(-1.0, 2.0, 3.0));
-        assert_vector(godot_vec_to_sr2(&godot), [1.0, 2.0, 3.0]);
-    }
-
-    #[test]
-    fn parent_transform_identity_preserves_orientation() {
-        let light = identity_light();
-        let transformed = transform_light_data_to_parent(&light, Basis::IDENTITY).unwrap();
-        assert_eq!(transformed.rotation, light.rotation);
-        assert_vector(direction(&transformed), [-1.0, 0.0, 0.0]);
-    }
-
-    #[test]
-    fn parent_transform_known_quarter_turn() {
-        // Godot +X maps to +Y and +Y maps to -X.
-        let relative = Basis {
-            rows: [
-                Vector3::new(0.0, -1.0, 0.0),
-                Vector3::new(1.0, 0.0, 0.0),
-                Vector3::new(0.0, 0.0, 1.0),
-            ],
-        };
-        let transformed = transform_light_data_to_parent(&identity_light(), relative).unwrap();
-
-        // SR2 +X is Godot -X, which maps to Godot -Y (SR2 -Y).
-        assert_vector(row(&transformed, 0), [0.0, -1.0, 0.0]);
-        // SR2 +Y is Godot +Y, which maps to Godot -X (SR2 +X).
-        assert_vector(row(&transformed, 1), [1.0, 0.0, 0.0]);
-        assert_vector(row(&transformed, 2), [0.0, 0.0, 1.0]);
-        // The spotlight direction starts at Godot +X (SR2 -X), which maps to Godot +Y.
-        assert_vector(direction(&transformed), [0.0, 1.0, 0.0]);
-    }
-
-    #[test]
-    fn rotate_light_data_known_quarter_turn() {
-        let rotated =
-            rotate_light_data(&identity_light(), Vector3::new(0.0, 0.0, 1.0), FRAC_PI_2).unwrap();
-
-        // Godot +X (SR2 -X) rotates to Godot +Y (SR2 +Y).
-        assert_vector(direction(&rotated), [0.0, 1.0, 0.0]);
-        // Godot -X (SR2 +X) rotates to Godot -Y (SR2 -Y).
-        assert_vector(row(&rotated, 0), [0.0, -1.0, 0.0]);
-        assert_vector(row(&rotated, 2), [0.0, 0.0, 1.0]);
-    }
-
-    #[test]
-    fn invalid_transform_inputs_are_rejected() {
-        let light = identity_light();
-        assert!(rotate_light_data(&light, Vector3::ZERO, 1.0).is_none());
-        assert!(rotate_light_data(&light, Vector3::BACK, f32::NAN).is_none());
-
-        let non_finite = Basis {
-            rows: [
-                Vector3::new(f32::NAN, 0.0, 0.0),
-                Vector3::new(0.0, 1.0, 0.0),
-                Vector3::new(0.0, 0.0, 1.0),
-            ],
-        };
-        assert!(transform_light_data_to_parent(&light, non_finite).is_none());
     }
 }

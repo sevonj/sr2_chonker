@@ -28,6 +28,18 @@ func first_of_class(node: Node, type_name: String) -> Node:
 	collect_class(node, type_name, result)
 	return result[0] if not result.is_empty() else null
 
+func inspect_light_at(index: int) -> void:
+	var browsers: Array = []
+	collect_class(editor, "LightBrowser", browsers)
+	if browsers.is_empty() or index < 0 or index >= browsers[0].get_child_count():
+		check(false, "light browser row out of range: " + str(index))
+		return
+	var button = browsers[0].get_child(index) as Button
+	if button == null:
+		check(false, "light browser row is not a button: " + str(index))
+		return
+	button.emit_signal("pressed")
+
 func current_inspector() -> Node:
 	return first_of_class(editor, "LightInspector")
 
@@ -96,7 +108,7 @@ func run() -> void:
 	editor.on_open_file_selected(ProjectSettings.globalize_path(FIXTURE))
 	await frames(6)
 
-	editor.inspect_light(0)
+	inspect_light_at(0)
 	await frames(3)
 	var source = current_inspector()
 	var source_name = text_edit(source, "set_light_name")
@@ -105,11 +117,11 @@ func run() -> void:
 		await finish()
 		return
 	source.set_light_name("shortcut_source")
-	editor.inspect_light(0)
+	inspect_light_at(0)
 	await frames(3)
 	editor.copy_light_params()
 
-	editor.inspect_light(1)
+	inspect_light_at(1)
 	await frames(3)
 	var target = current_inspector()
 	var target_name = text_edit(target, "set_light_name")
@@ -118,7 +130,7 @@ func run() -> void:
 		await finish()
 		return
 	target.set_light_name("shortcut_target")
-	editor.inspect_light(1)
+	inspect_light_at(1)
 	await frames(3)
 	target = current_inspector()
 	target_name = text_edit(target, "set_light_name")
@@ -148,13 +160,13 @@ func run() -> void:
 	await send_key(KEY_V, true)
 	check(current_light_name() == "shortcut_source", "Ctrl+V did not paste with viewport focus and pointer")
 
-	editor.inspect_light(1)
+	inspect_light_at(1)
 	await frames(3)
 	var target_again = current_inspector()
 	var target_again_name = text_edit(target_again, "set_light_name")
 	if target_again_name != null:
 		target_again.set_light_name("shortcut_target_again")
-	editor.inspect_light(1)
+	inspect_light_at(1)
 	await frames(3)
 	editor.get_viewport().gui_release_focus()
 	move_mouse(Vector2(4.0, 4.0))

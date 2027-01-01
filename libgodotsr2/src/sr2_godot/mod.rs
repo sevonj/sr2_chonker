@@ -13,20 +13,24 @@
 mod aabb;
 mod chunk;
 mod chunk_save;
+mod document;
 mod light;
+mod light_model;
 mod mesh;
 mod object;
+mod render_layers;
 mod transform;
-mod vector;
 mod visibility;
 mod world_collision;
 
 pub use aabb::*;
 pub use chunk::*;
+pub use document::*;
 pub use light::*;
+pub use light_model::*;
 pub use mesh::*;
 pub use object::*;
+pub use render_layers::*;
 pub use transform::*;
-pub use vector::*;
 pub use visibility::*;
 pub use world_collision::*;

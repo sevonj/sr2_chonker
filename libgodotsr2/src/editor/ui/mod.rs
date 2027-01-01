@@ -6,6 +6,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+mod inspector_controls;
 mod light_browser;
 mod light_inspector;
 mod object_browser;
@@ -14,6 +15,7 @@ mod ui_inspector;
 mod ui_list_button;
 mod ui_text_field;
 
+pub use inspector_controls::*;
 pub use light_browser::*;
 pub use light_inspector::*;
 pub use object_browser::*;

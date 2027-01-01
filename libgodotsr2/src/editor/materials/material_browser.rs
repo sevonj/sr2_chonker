@@ -68,7 +68,7 @@ impl MaterialBrowser {
     }
 
     pub fn refresh(&mut self) {
-        let material_count = self.chunk.bind().geometry.matlib.materials.len();
+        let material_count = self.chunk.bind().geometry().matlib.materials.len();
         if self.selected.is_some_and(|index| index >= material_count) {
             self.selected = None;
         }
@@ -81,7 +81,7 @@ impl MaterialBrowser {
 
         let chunk = self.chunk.clone();
         let button_group = self.button_group.clone();
-        for (i, mat) in chunk.bind().geometry.matlib.materials.iter().enumerate() {
+        for (i, mat) in chunk.bind().geometry().matlib.materials.iter().enumerate() {
             let mat_id = format!("{:#10X}", mat.id);
 
             let mut button = UiListButton::new(&mat_id);

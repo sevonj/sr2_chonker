@@ -16,9 +16,7 @@ use godot::classes::{
 use godot::prelude::*;
 use std::f32::consts::TAU;
 
-use crate::sr2_godot::{rotate_light_data, Sr2Light};
-
-use super::RenderLayer;
+use crate::sr2_godot::{rotate_light_data, RenderLayer, Sr2Light};
 
 pub const GIZMO_PICK_COLLISION_LAYER: u32 = 1 << 22;
 
@@ -581,8 +579,8 @@ impl Gizmo3D {
         let visible = match (self.target.clone(), self.camera.clone()) {
             (Some(target), Some(camera)) => {
                 target.is_visible_in_tree()
-                    && camera.get_cull_mask_value(RenderLayer::Lights as i32)
-                    && camera.get_cull_mask_value(RenderLayer::Gizmos as i32)
+                    && camera.get_cull_mask_value(RenderLayer::Lights.layer_number() as i32)
+                    && camera.get_cull_mask_value(RenderLayer::Gizmos.layer_number() as i32)
             }
             _ => false,
         };
