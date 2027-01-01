@@ -24,6 +24,16 @@ use super::{selectable_visibility, sr2_vec_to_godot, sr2_xform_to_godot};
 
 pub const OBJECT_PICK_COLLISION_LAYER: u32 = 1 << 20;
 
+fn object_render_layers(wave_killer: bool, has_primary: bool) -> (RenderLayer, RenderLayer) {
+    if wave_killer {
+        (RenderLayer::WaveKiller, RenderLayer::WaveKiller)
+    } else if has_primary {
+        (RenderLayer::Common, RenderLayer::Unknown)
+    } else {
+        (RenderLayer::Common, RenderLayer::Common)
+    }
+}
+
 /// Resolves the mesh buffer selected by a mesh header's `ptr_08` field.
 pub(crate) fn buffer_for_header<'a>(
     buffers: &'a [ChunkMeshBuffer],
@@ -58,7 +68,11 @@ impl INode3D for Sr2MeshInstance {
 }
 
 impl Sr2MeshInstance {
-    pub fn from_sr2(data: &ChunkPlacement, meshes: &[Sr2Mesh]) -> Result<Gd<Self>, VolitionError> {
+    pub fn from_sr2(
+        data: &ChunkPlacement,
+        meshes: &[Sr2Mesh],
+        wave_killer: bool,
+    ) -> Result<Gd<Self>, VolitionError> {
         let mesh_index =
             usize::try_from(data.render_model).map_err(|_| VolitionError::UnexpectedValue {
                 desc: "Object render model index is negative",
@@ -74,17 +88,14 @@ impl Sr2MeshInstance {
         let selected_material = mesh.selected_material.clone();
         let hover_material = mesh.hover_material.clone();
 
+        let (primary_layer, shadow_layer) =
+            object_render_layers(wave_killer, mesh.submesh_a.is_some());
         let submeshinst_a = mesh.submesh_a.as_ref().map(|sub| {
             let mut inst = MeshInstance3D::new_alloc();
             inst.set_mesh(sub);
-            inst.set_layer_mask(RenderLayer::Common.mask());
+            inst.set_layer_mask(primary_layer.mask());
             inst
         });
-        let shadow_layer = if mesh.submesh_a.is_some() {
-            RenderLayer::Unknown
-        } else {
-            RenderLayer::Common
-        };
         let submeshinst_b = mesh.submesh_b.as_ref().map(|sub| {
             let mut inst = MeshInstance3D::new_alloc();
             inst.set_mesh(sub);
@@ -470,8 +481,31 @@ fn build_submesh(
 
 #[cfg(test)]
 mod tests {
-    use super::{for_each_triangle, strip_triangle_indices, surface_is_valid};
+    use super::{
+        for_each_triangle, object_render_layers, strip_triangle_indices, surface_is_valid,
+    };
+    use crate::sr2_godot::RenderLayer;
     use v_types::{ChunkMeshBuffer, IndexBuffer, MeshBufferType, Surface, Vector, VertexBuffer};
+
+    #[test]
+    fn wave_killer_meshes_use_the_dedicated_layer() {
+        assert_eq!(
+            object_render_layers(true, false),
+            (RenderLayer::WaveKiller, RenderLayer::WaveKiller)
+        );
+        assert_eq!(
+            object_render_layers(true, true),
+            (RenderLayer::WaveKiller, RenderLayer::WaveKiller)
+        );
+        assert_eq!(
+            object_render_layers(false, true),
+            (RenderLayer::Common, RenderLayer::Unknown)
+        );
+        assert_eq!(
+            object_render_layers(false, false),
+            (RenderLayer::Common, RenderLayer::Common)
+        );
+    }
 
     #[test]
     fn triangle_strip_expansion_handles_winding_restarts_and_degenerates() {

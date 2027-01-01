@@ -1,7 +1,9 @@
 extends SceneTree
 
 const FIXTURE = "res://tests/fixtures/synthetic_interaction.g_chunk_pc"
+const WAVE_KILLER_FIXTURE = "res://tests/fixtures/synthetic_wave_killer.g_chunk_pc"
 const OBJECT_PICK_LAYER = 1 << 20
+const WAVE_KILLER_LAYER = 1 << 9
 
 var failures: Array[String] = []
 var editor: Node
@@ -360,6 +362,73 @@ func test_parent_tools() -> void:
 		check(not editor.parent_pick_active(), "Escape did not cancel parent pick")
 		check(light.get_parent() == object_mesh, "Escape changed the existing parent")
 
+func test_wave_killer_layer() -> void:
+	editor.on_open_file_selected(ProjectSettings.globalize_path(WAVE_KILLER_FIXTURE))
+	await frames(6)
+	var objects: Array = []
+	collect_class(editor, "Sr2Object", objects)
+	check(objects.size() == 1, "wave-killer fixture object count changed")
+	var rig = first_of_class(editor, "CameraRigOrbit")
+	var camera = first_of_class(editor, "Camera3D")
+	var panel = first_of_class(editor, "ViewportVisibilityPanel")
+	var wave_toggle = null
+	if panel != null:
+		wave_toggle = panel.find_child("wave_killer", true, false) as CheckBox
+	check(rig != null and camera != null, "wave-killer fixture camera is missing")
+	check(wave_toggle != null, "wave-killer visibility toggle is missing")
+	if wave_toggle != null:
+		check(not wave_toggle.button_pressed, "wave killers are not hidden by default")
+	if objects.is_empty() or rig == null or camera == null:
+		await open_fixture()
+		return
+
+	var object_mesh = objects[0].get_node_or_null("mesh") as Node3D
+	check(object_mesh != null, "wave-killer object mesh is missing")
+	if object_mesh != null:
+		var primary = object_mesh.get_node_or_null("submeshinst_a") as MeshInstance3D
+		var shadow = object_mesh.get_node_or_null("submeshinst_b") as MeshInstance3D
+		check(primary != null and primary.get_layer_mask() == WAVE_KILLER_LAYER, "wave-killer primary geometry is on the wrong layer")
+		if shadow != null:
+			check(shadow.get_layer_mask() == WAVE_KILLER_LAYER, "wave-killer shadow geometry is on the wrong layer")
+
+	var old_cull_mask = camera.cull_mask
+	var old_processing = rig.is_processing()
+	rig.set_process(false)
+	var pick_point = Vector3.ZERO
+	if object_mesh != null:
+		pick_point = object_mesh.global_position + Vector3(-0.25, 0.25, 0.0)
+	camera.global_position = pick_point + Vector3(0.0, 0.0, 10.0)
+	camera.look_at(pick_point, Vector3.UP)
+	camera.cull_mask = 0
+	await frames(3)
+	await physics_frame
+	await frames(2)
+	editor.deselect()
+	var object_button = browser_button("ObjectBrowser", 0)
+	check(object_button != null, "wave-killer object browser row is missing")
+	var screen = camera.unproject_position(pick_point)
+	rig.emit_signal("viewport_clicked", screen)
+	await frames(4)
+	check(object_button != null and not object_button.button_pressed, "hidden wave killer was picked")
+
+	camera.cull_mask = WAVE_KILLER_LAYER
+	if wave_toggle != null:
+		wave_toggle.button_pressed = true
+		wave_toggle.emit_signal("toggled", true)
+	await frames(3)
+	check((camera.cull_mask & WAVE_KILLER_LAYER) != 0, "wave-killer toggle did not enable its layer")
+	editor.deselect()
+	screen = camera.unproject_position(pick_point)
+	rig.emit_signal("viewport_clicked", screen)
+	await physics_frame
+	await frames(4)
+	object_button = browser_button("ObjectBrowser", 0)
+	check(object_button != null and object_button.button_pressed, "visible wave killer was not picked")
+
+	camera.cull_mask = old_cull_mask
+	rig.set_process(old_processing)
+	await open_fixture()
+
 func run() -> void:
 	root.size = Vector2i(1280, 720)
 	await frames(2)
@@ -367,6 +436,7 @@ func run() -> void:
 	root.add_child(editor)
 	await frames(3)
 	await open_fixture()
+	await test_wave_killer_layer()
 	await test_picking_fallback()
 	await test_selection_and_inspector()
 	await test_gizmo_cancel_on_inspector_edit()

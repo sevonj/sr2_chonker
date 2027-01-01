@@ -159,7 +159,8 @@ impl Chunk {
             .cloned()
             .map(|object| {
                 let placement = object_placement(document.geometry(), &object)?;
-                let mesh_inst = Sr2MeshInstance::from_sr2(placement, &meshes)?;
+                let mesh_inst =
+                    Sr2MeshInstance::from_sr2(placement, &meshes, object.is_wave_killer())?;
                 Ok(Sr2Object::from_sr2(object, mesh_inst))
             })
             .collect::<Result<Vec<_>, VolitionError>>()?;
@@ -827,7 +828,7 @@ mod tests {
         for render_model in [-1, 99] {
             let mut placement = geometry.placements[0].clone();
             placement.render_model = render_model;
-            let error = Sr2MeshInstance::from_sr2(&placement, &[]).unwrap_err();
+            let error = Sr2MeshInstance::from_sr2(&placement, &[], false).unwrap_err();
             assert!(error.to_string().contains("render model index"));
         }
     }

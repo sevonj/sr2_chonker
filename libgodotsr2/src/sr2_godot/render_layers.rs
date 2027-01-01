@@ -23,6 +23,7 @@ pub enum RenderLayer {
     Lights = 7,
     LightShapes = 8,
     SelectedBBox = 9,
+    WaveKiller = 10,
 }
 
 impl RenderLayer {
@@ -36,7 +37,11 @@ impl RenderLayer {
         | Self::LightShapes.mask()
         | Self::SelectedBBox.mask();
 
-    pub const ALL: [Self; 9] = [
+    /// Render layers whose objects can be picked in the viewport.
+    pub const OBJECT_MASK: u32 =
+        Self::Common.mask() | Self::Unknown.mask() | Self::WaveKiller.mask();
+
+    pub const ALL: [Self; 10] = [
         Self::Common,
         Self::Gizmos,
         Self::Collisions,
@@ -46,6 +51,7 @@ impl RenderLayer {
         Self::Lights,
         Self::LightShapes,
         Self::SelectedBBox,
+        Self::WaveKiller,
     ];
 
     /// Returns the 1-based Godot layer number.
@@ -69,6 +75,7 @@ impl RenderLayer {
             7 => Some(Self::Lights),
             8 => Some(Self::LightShapes),
             9 => Some(Self::SelectedBBox),
+            10 => Some(Self::WaveKiller),
             _ => None,
         }
     }
@@ -97,8 +104,13 @@ mod tests {
             assert_eq!(layer.mask(), 1 << (number - 1));
         }
         assert_eq!(RenderLayer::DEFAULT_MASK, 0x1e7);
+        assert_eq!(RenderLayer::OBJECT_MASK, 0x211);
+        assert_eq!(
+            RenderLayer::DEFAULT_MASK & RenderLayer::WaveKiller.mask(),
+            0
+        );
         assert_eq!(RenderLayer::from_layer_number(0), None);
-        assert_eq!(RenderLayer::from_layer_number(10), None);
+        assert_eq!(RenderLayer::from_layer_number(11), None);
         assert_eq!(RenderLayer::from_layer_number(32), None);
         assert_eq!(RenderLayer::mask_for_layer_number(0), None);
         assert_eq!(RenderLayer::mask_for_layer_number(32), None);

@@ -24,6 +24,7 @@ pub struct ViewportVisibilityPanel {
 
     check_grid: Gd<CheckBox>,
     check_common: Gd<CheckBox>,
+    check_wave_killer: Gd<CheckBox>,
     check_lights: Gd<CheckBox>,
     check_light_shapes: Gd<CheckBox>,
     check_collision: Gd<CheckBox>,
@@ -47,6 +48,9 @@ impl IPanelContainer for ViewportVisibilityPanel {
         );
         self.check_common.set_pressed_no_signal(
             cam.get_cull_mask_value(RenderLayer::Common.layer_number() as i32),
+        );
+        self.check_wave_killer.set_pressed_no_signal(
+            cam.get_cull_mask_value(RenderLayer::WaveKiller.layer_number() as i32),
         );
         self.check_lights.set_pressed_no_signal(
             cam.get_cull_mask_value(RenderLayer::Lights.layer_number() as i32),
@@ -90,6 +94,7 @@ impl ViewportVisibilityPanel {
             camera,
             check_grid: CheckBox::new_alloc(),
             check_common: CheckBox::new_alloc(),
+            check_wave_killer: CheckBox::new_alloc(),
             check_lights: CheckBox::new_alloc(),
             check_light_shapes: CheckBox::new_alloc(),
             check_collision: CheckBox::new_alloc(),
@@ -126,6 +131,18 @@ impl ViewportVisibilityPanel {
             "toggled",
             &Callable::from_object_method(&self.to_gd(), "set_layer")
                 .bind(&[Variant::from(RenderLayer::Common.layer_number())]),
+        );
+
+        let mut check_wave_killer = self.check_wave_killer.clone();
+        check_wave_killer.set_name("wave_killer");
+        check_wave_killer.set_text("Wave killers");
+        check_wave_killer.set_tooltip_text("Water masks used by the game; hidden by default");
+        check_wave_killer.add_theme_font_size_override("font_size", 14);
+        check_wave_killer.add_theme_font_override("font", &font_monospace);
+        check_wave_killer.connect(
+            "toggled",
+            &Callable::from_object_method(&self.to_gd(), "set_layer")
+                .bind(&[Variant::from(RenderLayer::WaveKiller.layer_number())]),
         );
 
         let mut check_lights = self.check_lights.clone();
@@ -193,6 +210,7 @@ impl ViewportVisibilityPanel {
         vbox.add_child(&title);
         vbox.add_child(&check_grid);
         vbox.add_child(&check_common);
+        vbox.add_child(&check_wave_killer);
         vbox.add_child(&check_lights);
         vbox.add_child(&check_light_shapes);
         vbox.add_child(&check_collision);

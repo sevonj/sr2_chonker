@@ -17,12 +17,14 @@ use super::aabb::build_bbox_mesh;
 use super::{sr2_aabb_to_godot, Sr2MeshInstance};
 
 const OBJECT_RECORD_SIZE: usize = 0x50;
+const WAVE_KILLER_FLAG: u32 = 0x10;
 
 #[derive(Debug, Clone)]
 pub struct ChunkObject {
     pub cull_box_min: Vector,
     pub cull_box_max: Vector,
     pub idx_mesh_inst: u32,
+    pub flags34: u32,
     pub name: String,
 }
 
@@ -49,6 +51,7 @@ pub fn parse_objects(data: &[u8], count: usize) -> Result<Vec<ChunkObject>, Voli
             cull_box_min: Vector::from_bytes(record)?,
             cull_box_max: Vector::from_bytes(&record[0x10..])?,
             idx_mesh_inst: read_u32_le(record, 0x40),
+            flags34: read_u32_le(record, 0x34),
             name: String::new(),
         });
         offset = end;
@@ -67,6 +70,16 @@ pub fn parse_objects(data: &[u8], count: usize) -> Result<Vec<ChunkObject>, Voli
     }
 
     Ok(objects)
+}
+
+impl ChunkObject {
+    pub fn is_wave_killer(&self) -> bool {
+        if self.flags34 & WAVE_KILLER_FLAG != 0 {
+            return true;
+        }
+        let name = self.name.to_ascii_lowercase();
+        name.starts_with("wtr_wavekiller") || name.starts_with("wavkiller")
+    }
 }
 
 #[derive(Debug, GodotClass)]
@@ -156,5 +169,42 @@ impl Sr2Object {
 
         let name = self.data.name.clone();
         self.base_mut().set_name(&name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_objects, OBJECT_RECORD_SIZE};
+
+    fn object_record(flags34: u32) -> [u8; OBJECT_RECORD_SIZE] {
+        let mut record = [0; OBJECT_RECORD_SIZE];
+        record[0x34..0x38].copy_from_slice(&flags34.to_le_bytes());
+        record
+    }
+
+    #[test]
+    fn wave_killer_flag_and_name_fallback_are_detected() {
+        let entries = [
+            (0x10, "ordinary"),
+            (0, "Wtr_WaveKiller01"),
+            (0, "wAvKiLlEr02"),
+            (0x08, "water_plane"),
+        ];
+        let mut data = Vec::new();
+        for &(flags34, _) in &entries {
+            data.extend_from_slice(&object_record(flags34));
+        }
+        for &(_, name) in &entries {
+            data.extend_from_slice(name.as_bytes());
+            data.push(0);
+        }
+
+        let objects = parse_objects(&data, entries.len()).unwrap();
+        assert!(objects[0].is_wave_killer());
+        assert_eq!(objects[0].flags34, 0x10);
+        assert!(objects[1].is_wave_killer());
+        assert!(objects[2].is_wave_killer());
+        assert!(!objects[3].is_wave_killer());
+        assert_eq!(objects[3].flags34, 0x08);
     }
 }

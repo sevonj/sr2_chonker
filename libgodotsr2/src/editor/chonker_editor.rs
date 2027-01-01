@@ -1147,9 +1147,7 @@ impl ChonkerEditor {
         } else {
             OBJECT_PICK_COLLISION_LAYER | LIGHT_PICK_COLLISION_LAYER
         };
-        if !camera.get_cull_mask_value(RenderLayer::Common.layer_number() as i32)
-            && !camera.get_cull_mask_value(RenderLayer::Unknown.layer_number() as i32)
-        {
+        if cull_mask & RenderLayer::OBJECT_MASK == 0 {
             pick_mask &= !OBJECT_PICK_COLLISION_LAYER;
         }
         if !object_only && !camera.get_cull_mask_value(RenderLayer::Lights.layer_number() as i32) {
