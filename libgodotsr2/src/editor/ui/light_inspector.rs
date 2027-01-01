@@ -58,6 +58,9 @@ impl LightInspector {
     #[signal]
     fn parent_selected(idx: u32);
 
+    #[signal]
+    fn edit_started();
+
     #[func]
     fn set_number(&mut self, value: f64, field: u32) {
         let Some(mut data) = self.chunk.bind().light_data(self.light_index) else {
@@ -297,6 +300,7 @@ impl LightInspector {
     }
 
     fn update(&mut self, data: Sr2LightData) -> bool {
+        self.base_mut().emit_signal("edit_started", &[]);
         if !self.chunk.bind_mut().update_light(self.light_index, data) {
             godot_warn!("Could not update light {}", self.light_index);
             return false;

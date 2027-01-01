@@ -14,8 +14,8 @@ use godot::classes::{
     control::{LayoutPreset, MouseFilter, SizeFlags},
     file_dialog::{Access, FileMode},
     ConfirmationDialog, Control, FileDialog, HBoxContainer, InputEvent, InputEventKey, Label,
-    MarginContainer, MenuButton, Node, PanelContainer, PhysicsRayQueryParameters3D, PopupMenu,
-    Shortcut, StyleBox, SubViewport, SubViewportContainer, VBoxContainer,
+    LineEdit, MarginContainer, MenuButton, Node, PanelContainer, PhysicsRayQueryParameters3D,
+    PopupMenu, SpinBox, StyleBox, SubViewport, SubViewportContainer, TextEdit, VBoxContainer,
 };
 use godot::global::Key;
 
@@ -35,6 +35,7 @@ use crate::sr2_godot::{
 enum SelectionTarget {
     Object(usize),
     Light(usize),
+    Material(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,26 +51,10 @@ const FILE_SAVE_AS_ID: i32 = 1;
 const FILE_CLOSE_ID: i32 = 2;
 const FILE_QUIT_ID: i32 = 3;
 const FILE_DISCARD_ID: i32 = 4;
-const OPEN_ITEM_INDEX: i32 = 0;
 const SAVE_AS_ITEM_INDEX: i32 = 1;
 const CLOSE_ITEM_INDEX: i32 = 2;
-const QUIT_ITEM_INDEX: i32 = 3;
 const DISCARD_ITEM_INDEX: i32 = 4;
 const VIEWPORT_ADD_LIGHT_ID: i32 = 0;
-
-fn file_shortcut(key: Key, shift: bool) -> Gd<Shortcut> {
-    let mut event = InputEventKey::new_gd();
-    event.set_keycode(key);
-    event.set_pressed(true);
-    event.set_ctrl_pressed(true);
-    event.set_shift_pressed(shift);
-
-    let mut events = VarArray::new();
-    events.push(&event.to_variant());
-    let mut shortcut = Shortcut::new_gd();
-    shortcut.set_events(&events.upcast_any_array());
-    shortcut
-}
 
 /// The root [Node] of an
 #[derive(Debug, GodotClass)]
@@ -96,6 +81,7 @@ pub struct ChonkerEditor {
     pending_action: Option<DocumentAction>,
     viewport_context_menu: Gd<PopupMenu>,
     ui_browser: Gd<UiBrowser>,
+    material_browser: Option<Gd<MaterialBrowser>>,
     object_browser: Option<Gd<ObjectBrowser>>,
     light_browser: Option<Gd<LightBrowser>>,
     ui_inspector: Gd<UiInspector>,
@@ -135,6 +121,7 @@ impl INode for ChonkerEditor {
             pending_action: None,
             viewport_context_menu: PopupMenu::new_alloc(),
             ui_browser: UiBrowser::new_alloc(),
+            material_browser: None,
             object_browser: None,
             light_browser: None,
             ui_inspector: UiInspector::new_alloc(),
@@ -176,6 +163,9 @@ impl INode for ChonkerEditor {
         let physical_keycode = event.get_physical_keycode();
         let ctrl_pressed = event.is_ctrl_pressed();
         let shift_pressed = event.is_shift_pressed();
+        if self.shortcut_input_blocked() {
+            return;
+        }
         if ctrl_pressed && !shift_pressed && (keycode == Key::O || physical_keycode == Key::O) {
             self.show_open_dialog();
             return;
@@ -192,50 +182,52 @@ impl INode for ChonkerEditor {
             self.request_quit();
             return;
         }
+
+        let viewport_shortcut = self.viewport_shortcut_allowed();
         if ctrl_pressed && !shift_pressed && (keycode == Key::C || physical_keycode == Key::C) {
-            if self.mouse_is_over_viewport() {
+            if viewport_shortcut {
                 self.copy_light_params();
             }
             return;
         }
         if ctrl_pressed && !shift_pressed && (keycode == Key::V || physical_keycode == Key::V) {
-            if self.mouse_is_over_viewport() {
+            if viewport_shortcut {
                 self.paste_light_params();
             }
             return;
         }
         if shift_pressed && (keycode == Key::A || physical_keycode == Key::A) {
-            if self.mouse_is_over_viewport() {
+            if viewport_shortcut {
                 self.show_viewport_context_menu();
             }
             return;
         }
         if shift_pressed && (keycode == Key::D || physical_keycode == Key::D) {
-            if self.mouse_is_over_viewport() {
+            if viewport_shortcut {
                 self.duplicate_selected_light();
             }
             return;
         }
         if keycode == Key::DELETE || physical_keycode == Key::DELETE {
-            if self.mouse_is_over_viewport() {
+            if viewport_shortcut {
                 self.delete_selected_light();
             }
             return;
         }
         if keycode == Key::F || physical_keycode == Key::F {
-            if self.mouse_is_over_viewport() {
+            if viewport_shortcut {
                 self.center_camera_on_selection();
             }
             return;
         }
         if keycode == Key::G || physical_keycode == Key::G {
-            if self.mouse_is_over_viewport() {
+            if viewport_shortcut {
                 self.scn_gizmo.bind_mut().set_mode(GizmoMode::Translate);
             }
             return;
         }
         if keycode == Key::R || physical_keycode == Key::R {
-            if self.mouse_is_over_viewport() {
+            if viewport_shortcut {
                 self.scn_gizmo.bind_mut().set_mode(GizmoMode::Rotate);
             }
             return;
@@ -246,7 +238,7 @@ impl INode for ChonkerEditor {
         if self.scn_gizmo.bind_mut().cancel_drag() {
             return;
         }
-        if self.mouse_is_over_viewport() {
+        if viewport_shortcut {
             self.deselect();
         }
     }
@@ -347,10 +339,16 @@ impl ChonkerEditor {
     }
 
     #[func]
+    fn on_light_edit_started(&mut self) {
+        self.scn_gizmo.bind_mut().cancel_drag();
+    }
+
+    #[func]
     fn on_viewport_context_menu_id_pressed(&mut self, id: i32) {
         if id != VIEWPORT_ADD_LIGHT_ID {
             return;
         }
+        self.scn_gizmo.bind_mut().cancel_drag();
         let Some(mut chunk) = self.edited_chunk.clone() else {
             return;
         };
@@ -365,14 +363,19 @@ impl ChonkerEditor {
 
     #[func]
     fn inspect_material(&mut self, index: u32) {
-        self.ui_inspector.bind_mut().clear_inspector();
         let Some(chunk) = self.edited_chunk.clone() else {
             return;
         };
-        match MaterialInspector::new(chunk, index as usize) {
-            Ok(inspector) => self.ui_inspector.bind_mut().set_inspector(inspector),
-            Err(error) => godot_warn!("{error}"),
-        }
+        let inspector = match MaterialInspector::new(chunk, index as usize) {
+            Ok(inspector) => inspector,
+            Err(error) => {
+                godot_warn!("{error}");
+                return;
+            }
+        };
+        self.scn_gizmo.bind_mut().cancel_drag();
+        self.ui_inspector.bind_mut().set_inspector(inspector);
+        self.select(SelectionTarget::Material(index as usize));
     }
 
     #[func]
@@ -385,7 +388,6 @@ impl ChonkerEditor {
     }
 
     fn inspect_object_impl(&mut self, index: u32, focus_camera: bool) {
-        self.ui_inspector.bind_mut().clear_inspector();
         let Some(chunk) = self.edited_chunk.clone() else {
             return;
         };
@@ -397,6 +399,8 @@ impl ChonkerEditor {
             godot_warn!("Invalid object index: {index}");
             return;
         };
+        self.scn_gizmo.bind_mut().cancel_drag();
+        self.ui_inspector.bind_mut().clear_inspector();
         let center = object.bind().focus_position();
         self.select(SelectionTarget::Object(index as usize));
         if focus_camera {
@@ -406,6 +410,9 @@ impl ChonkerEditor {
 
     #[func]
     fn on_viewport_clicked(&mut self, position: Vector2) {
+        if let Some(mut viewport) = self.base().get_viewport() {
+            viewport.gui_release_focus();
+        }
         if self.scn_gizmo.bind().is_dragging() {
             return;
         }
@@ -416,6 +423,7 @@ impl ChonkerEditor {
         match self.pick_target(position) {
             Some(SelectionTarget::Object(index)) => self.inspect_object_from_viewport(index as u32),
             Some(SelectionTarget::Light(index)) => self.inspect_light_from_viewport(index as u32),
+            Some(SelectionTarget::Material(index)) => self.inspect_material(index as u32),
             None => {
                 self.set_hovered(None);
                 self.deselect();
@@ -523,6 +531,7 @@ impl ChonkerEditor {
     }
 
     fn duplicate_selected_light(&mut self) {
+        self.scn_gizmo.bind_mut().cancel_drag();
         let Some(SelectionTarget::Light(index)) = self.selected else {
             return;
         };
@@ -553,6 +562,7 @@ impl ChonkerEditor {
 
     #[func]
     fn paste_light_params(&mut self) {
+        self.scn_gizmo.bind_mut().cancel_drag();
         let Some(SelectionTarget::Light(index)) = self.selected else {
             return;
         };
@@ -570,6 +580,7 @@ impl ChonkerEditor {
     }
 
     fn delete_selected_light(&mut self) {
+        self.scn_gizmo.bind_mut().cancel_drag();
         let Some(SelectionTarget::Light(index)) = self.selected else {
             return;
         };
@@ -598,7 +609,6 @@ impl ChonkerEditor {
     }
 
     fn inspect_light_impl(&mut self, index: u32, focus_camera: bool) {
-        self.ui_inspector.bind_mut().clear_inspector();
         let Some(chunk) = self.edited_chunk.clone() else {
             return;
         };
@@ -610,6 +620,7 @@ impl ChonkerEditor {
             godot_warn!("Invalid light index: {index}");
             return;
         };
+        self.scn_gizmo.bind_mut().cancel_drag();
         self.set_light_inspector(chunk.clone(), index as usize);
         let center = light.bind().focus_position();
         self.select(SelectionTarget::Light(index as usize));
@@ -649,6 +660,7 @@ impl ChonkerEditor {
                     .lights
                     .get(index)
                     .map(|light| light.bind().focus_position()),
+                SelectionTarget::Material(_) => None,
             }
         };
         if let Some(center) = center {
@@ -680,6 +692,10 @@ impl ChonkerEditor {
     fn set_light_inspector(&mut self, chunk: Gd<Chunk>, index: usize) {
         let mut inspector = LightInspector::new(chunk, index);
         inspector.connect(
+            "edit_started",
+            &Callable::from_object_method(&self.to_gd(), "on_light_edit_started"),
+        );
+        inspector.connect(
             "parent_changed",
             &Callable::from_object_method(&self.to_gd(), "on_light_parent_changed"),
         );
@@ -688,6 +704,46 @@ impl ChonkerEditor {
             &Callable::from_object_method(&self.to_gd(), "on_parent_selected"),
         );
         self.ui_inspector.bind_mut().set_inspector(inspector);
+    }
+
+    fn shortcut_input_blocked(&self) -> bool {
+        if self.open_dialog.is_visible()
+            || self.save_dialog.is_visible()
+            || self.unsaved_dialog.is_visible()
+            || self.viewport_context_menu.is_visible()
+        {
+            return true;
+        }
+        let file_menu = self.file_menu.clone();
+        if let Some(popup) = file_menu.get_popup() {
+            if popup.is_visible() {
+                return true;
+            }
+        }
+
+        let Some(viewport) = self.base().get_viewport() else {
+            return true;
+        };
+        let Some(focus) = viewport.gui_get_focus_owner() else {
+            return false;
+        };
+        focus.clone().try_cast::<LineEdit>().is_ok()
+            || focus.clone().try_cast::<TextEdit>().is_ok()
+            || focus.clone().try_cast::<SpinBox>().is_ok()
+    }
+
+    fn viewport_shortcut_allowed(&self) -> bool {
+        if !self.mouse_is_over_viewport() {
+            return false;
+        }
+        let Some(viewport) = self.base().get_viewport() else {
+            return false;
+        };
+        let Some(focus) = viewport.gui_get_focus_owner() else {
+            return true;
+        };
+        let focus_node: Gd<Node> = focus.clone().upcast();
+        !self.ui_hbox.is_ancestor_of(&focus_node)
     }
 
     fn mouse_is_over_viewport(&self) -> bool {
@@ -734,6 +790,9 @@ impl ChonkerEditor {
     }
 
     fn clear_browser_selection(&self) {
+        if let Some(mut browser) = self.material_browser.clone() {
+            browser.bind_mut().clear_selection();
+        }
         if let Some(mut browser) = self.object_browser.clone() {
             browser.bind_mut().clear_selection();
         }
@@ -761,7 +820,7 @@ impl ChonkerEditor {
                     None
                 }
             }
-            None => None,
+            Some(SelectionTarget::Material(_)) | None => None,
         }
     }
 
@@ -848,6 +907,7 @@ impl ChonkerEditor {
                         name.to_string()
                     }
                 }),
+                SelectionTarget::Material(_) => None,
             }
         });
         let mut label = self.hovered_label.clone();
@@ -883,6 +943,7 @@ impl ChonkerEditor {
                     light.bind_mut().set_selected(selected);
                 }
             }
+            SelectionTarget::Material(_) => {}
         }
     }
 
@@ -909,6 +970,7 @@ impl ChonkerEditor {
                     light.bind_mut().set_hovered(hovered);
                 }
             }
+            SelectionTarget::Material(_) => {}
         }
     }
 
@@ -916,19 +978,26 @@ impl ChonkerEditor {
         let tab = match target {
             SelectionTarget::Object(_) => BrowserTab::Objects,
             SelectionTarget::Light(_) => BrowserTab::Lights,
+            SelectionTarget::Material(_) => BrowserTab::Materials,
         };
         let mut ui_browser = self.ui_browser.clone();
         ui_browser.bind_mut().show_tab(tab);
+        if let Some(mut browser) = self.material_browser.clone() {
+            match target {
+                SelectionTarget::Material(index) => browser.bind_mut().select(index),
+                _ => browser.bind_mut().clear_selection(),
+            }
+        }
         if let Some(mut browser) = self.object_browser.clone() {
             match target {
                 SelectionTarget::Object(index) => browser.bind_mut().select(index),
-                SelectionTarget::Light(_) => browser.bind_mut().clear_selection(),
+                _ => browser.bind_mut().clear_selection(),
             }
         }
         if let Some(mut browser) = self.light_browser.clone() {
             match target {
-                SelectionTarget::Object(_) => browser.bind_mut().clear_selection(),
                 SelectionTarget::Light(index) => browser.bind_mut().select(index),
+                _ => browser.bind_mut().clear_selection(),
             }
         }
     }
@@ -962,21 +1031,49 @@ impl ChonkerEditor {
         query.set_collide_with_areas(false);
         query.set_collide_with_bodies(true);
 
-        let result = space.intersect_ray(&query);
-        if result.is_empty() {
-            return None;
+        let max_hits = {
+            let chunk = chunk.bind();
+            chunk
+                .objects
+                .len()
+                .saturating_add(chunk.lights.len())
+                .saturating_add(1)
+        };
+        let mut excluded = Array::<Rid>::new();
+        for _ in 0..max_hits {
+            query.set_exclude(&excluded);
+            let result = space.intersect_ray(&query);
+            if result.is_empty() {
+                return None;
+            }
+            let rid = result
+                .get(&Variant::from("rid"))
+                .and_then(|value| value.try_to::<Rid>().ok());
+            let Some(rid) = rid else {
+                return None;
+            };
+            let collider = result
+                .get(&Variant::from("collider"))
+                .and_then(|value| value.try_to::<Gd<Node>>().ok());
+            if let Some(collider) = collider {
+                if let Some(target) = self.selection_from_collider(&collider, &chunk, cull_mask) {
+                    return Some(target);
+                }
+            }
+            excluded.push(rid);
         }
-        let collider = result
-            .get(&Variant::from("collider"))?
-            .try_to::<Gd<Node>>()
-            .ok()?;
+        None
+    }
 
-        let mut node = Some(collider);
+    fn selection_from_collider(
+        &self,
+        collider: &Gd<Node>,
+        chunk: &Gd<Chunk>,
+        cull_mask: u32,
+    ) -> Option<SelectionTarget> {
+        let mut node = Some(collider.clone());
         while let Some(current) = node {
             if let Ok(object) = current.clone().try_cast::<Sr2Object>() {
-                if !Self::object_is_visible(&object, cull_mask) {
-                    return None;
-                }
                 let id = object.instance_id();
                 let index = {
                     let chunk = chunk.bind();
@@ -985,7 +1082,8 @@ impl ChonkerEditor {
                         .iter()
                         .position(|candidate| candidate.instance_id() == id)
                 };
-                return index.map(SelectionTarget::Object);
+                let visible = object.bind().is_selectable_visible(cull_mask);
+                return index.filter(|_| visible).map(SelectionTarget::Object);
             }
             if let Ok(light) = current.clone().try_cast::<Sr2Light>() {
                 let id = light.instance_id();
@@ -996,20 +1094,12 @@ impl ChonkerEditor {
                         .iter()
                         .position(|candidate| candidate.instance_id() == id)
                 };
-                return index.map(SelectionTarget::Light);
+                let visible = light.bind().is_selectable_visible(cull_mask);
+                return index.filter(|_| visible).map(SelectionTarget::Light);
             }
             node = current.get_parent();
         }
         None
-    }
-
-    fn object_is_visible(object: &Gd<Sr2Object>, cull_mask: u32) -> bool {
-        let mesh = object.bind().mesh_instance();
-        let mesh = mesh.bind();
-        [mesh.submeshinst_a.clone(), mesh.submeshinst_b.clone()]
-            .into_iter()
-            .flatten()
-            .any(|instance| instance.get_layer_mask() & cull_mask != 0)
     }
 
     fn setup_scene(&mut self) {
@@ -1080,13 +1170,9 @@ impl ChonkerEditor {
         };
         popup.set_name("file_popup");
         popup.add_item_ex("Open...").id(FILE_OPEN_ID).done();
-        popup.set_item_shortcut(OPEN_ITEM_INDEX, &file_shortcut(Key::O, false));
         popup.add_item_ex("Save As...").id(FILE_SAVE_AS_ID).done();
-        popup.set_item_shortcut(SAVE_AS_ITEM_INDEX, &file_shortcut(Key::S, true));
         popup.add_item_ex("Close").id(FILE_CLOSE_ID).done();
-        popup.set_item_shortcut(CLOSE_ITEM_INDEX, &file_shortcut(Key::W, false));
         popup.add_item_ex("Quit").id(FILE_QUIT_ID).done();
-        popup.set_item_shortcut(QUIT_ITEM_INDEX, &file_shortcut(Key::Q, false));
         popup
             .add_item_ex("Discard changes and reload")
             .id(FILE_DISCARD_ID)
@@ -1369,6 +1455,7 @@ impl ChonkerEditor {
         self.scn_gizmo.bind_mut().cancel_drag();
         self.scn_gizmo.bind_mut().set_target(None);
         self.ui_browser.bind_mut().clear_browser();
+        self.material_browser = None;
         self.object_browser = None;
         self.light_browser = None;
         self.ui_inspector.bind_mut().clear_inspector();
@@ -1425,6 +1512,7 @@ impl ChonkerEditor {
             "selected",
             &Callable::from_object_method(&self.to_gd(), "inspect_light"),
         );
+        self.material_browser = Some(mat_browser.clone());
         self.object_browser = Some(object_browser.clone());
         self.light_browser = Some(light_browser.clone());
         {

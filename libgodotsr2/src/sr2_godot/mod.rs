@@ -18,6 +18,7 @@ mod mesh;
 mod object;
 mod transform;
 mod vector;
+mod visibility;
 mod world_collision;
 
 pub use aabb::*;
@@ -27,4 +28,5 @@ pub use mesh::*;
 pub use object::*;
 pub use transform::*;
 pub use vector::*;
+pub use visibility::*;
 pub use world_collision::*;

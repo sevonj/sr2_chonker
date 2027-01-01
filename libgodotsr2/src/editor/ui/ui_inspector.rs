@@ -64,9 +64,11 @@ impl UiInspector {
     }
 
     pub fn clear_inspector(&mut self) {
-        if let Some(old_content) = &mut self.ui_content {
+        if let Some(mut old_content) = self.ui_content.take() {
+            if let Some(mut parent) = old_content.get_parent() {
+                parent.remove_child(&old_content);
+            }
             old_content.queue_free();
-            self.ui_content = None;
         }
     }
 }

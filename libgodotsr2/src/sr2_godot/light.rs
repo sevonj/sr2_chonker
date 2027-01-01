@@ -17,7 +17,7 @@ use std::f32::consts::{PI, TAU};
 
 use crate::editor::RenderLayer;
 
-use super::{godot_vec_to_sr2, sr2_vec_to_godot};
+use super::{godot_vec_to_sr2, selectable_visibility, sr2_vec_to_godot};
 
 pub const LIGHT_PICK_COLLISION_LAYER: u32 = 1 << 21;
 const LIGHT_PICK_RADIUS: f32 = 1.0;
@@ -122,6 +122,15 @@ impl Sr2Light {
 
     pub fn data(&self) -> &v_types::Light {
         &self.data
+    }
+
+    pub fn is_selectable_visible(&self, camera_mask: u32) -> bool {
+        let sprite = self.sprite.clone();
+        selectable_visibility(
+            self.base().is_visible_in_tree() && sprite.is_visible_in_tree(),
+            sprite.get_layer_mask(),
+            camera_mask,
+        )
     }
 
     pub fn preview_data(&mut self, data: &v_types::Light) {

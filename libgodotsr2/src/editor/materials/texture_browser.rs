@@ -40,7 +40,9 @@ impl TextureBrowser {
     }
 
     pub fn refresh(&mut self) {
-        for mut child in self.base_mut().get_children().iter_shared() {
+        let children = self.base().get_children();
+        for mut child in children.iter_shared() {
+            self.base_mut().remove_child(&child);
             child.queue_free();
         }
 
