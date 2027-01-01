@@ -12,6 +12,7 @@ use godot::classes::control::SizeFlags;
 use godot::prelude::*;
 
 use godot::classes::{HBoxContainer, IMarginContainer, Label, MarginContainer, VBoxContainer};
+use v_types::VolitionError;
 
 #[derive(Debug, GodotClass)]
 #[class(no_init, base=MarginContainer)]
@@ -30,6 +31,21 @@ pub struct MaterialInspector {
     base: Base<MarginContainer>,
 }
 
+fn material_at(
+    geometry: &v_types::ChunkGeometry,
+    index: usize,
+) -> Result<v_types::MaterialRearranged, VolitionError> {
+    geometry
+        .matlib
+        .materials
+        .get(index)
+        .cloned()
+        .ok_or(VolitionError::UnexpectedValue {
+            desc: "Material index is out of range",
+            got: i32::try_from(index).unwrap_or(i32::MAX),
+        })
+}
+
 #[godot_api]
 impl IMarginContainer for MaterialInspector {
     fn ready(&mut self) {
@@ -39,8 +55,8 @@ impl IMarginContainer for MaterialInspector {
 }
 
 impl MaterialInspector {
-    pub fn new(chunk: Gd<Chunk>, mat_index: usize) -> Gd<Self> {
-        let material = &chunk.bind().geometry.matlib.materials[mat_index].clone();
+    pub fn new(chunk: Gd<Chunk>, mat_index: usize) -> Result<Gd<Self>, VolitionError> {
+        let material = material_at(&chunk.bind().geometry, mat_index)?;
 
         let ui_mat_checksum =
             UiTextField::new_read_only("Material:", format!("{:#10X}", material.id).as_str());
@@ -50,14 +66,14 @@ impl MaterialInspector {
 
         let ui_textures = VBoxContainer::new_alloc();
 
-        Gd::from_init_fn(|base| Self {
+        Ok(Gd::from_init_fn(|base| Self {
             chunk,
             mat_index,
             ui_mat_checksum,
             ui_shad_checksum,
             ui_textures,
             base,
-        })
+        }))
     }
 
     pub fn setup_ui(&mut self) {
@@ -77,10 +93,23 @@ impl MaterialInspector {
         ui_textures.set_name("ui_textures");
         ui_textures.set_h_size_flags(SizeFlags::EXPAND_FILL);
 
-        let mat = &self.chunk.bind().geometry.matlib.materials[self.mat_index].clone();
+        let mat = match material_at(&self.chunk.bind().geometry, self.mat_index) {
+            Ok(mat) => mat,
+            Err(error) => {
+                godot_error!("{error}");
+                return;
+            }
+        };
 
         for (idx, tex) in mat.textures.iter().enumerate() {
-            ui_textures.add_child(&UiTextureEntry::new(idx, tex, &self.chunk.bind().geometry));
+            match UiTextureEntry::new(idx, tex, &self.chunk.bind().geometry) {
+                Ok(Some(entry)) => ui_textures.add_child(&entry),
+                Ok(None) => {}
+                Err(error) => {
+                    godot_error!("{error}");
+                    return;
+                }
+            }
         }
 
         main_vbox.add_child(&ui_textures);
@@ -101,7 +130,30 @@ impl UiTextureEntry {
         idx: usize,
         data: &v_types::MaterialTextureEntry,
         chunk: &v_types::ChunkGeometry,
-    ) -> Gd<Self> {
+    ) -> Result<Option<Gd<Self>>, VolitionError> {
+        if data.is_placeholder() {
+            return Ok(None);
+        }
+        let index = usize::try_from(data.index).map_err(|_| VolitionError::UnexpectedValue {
+            desc: "Texture index is negative",
+            got: data.index as i32,
+        })?;
+        if data.flags < 0 {
+            return Err(VolitionError::UnexpectedValue {
+                desc: "Texture entry has invalid flags",
+                got: data.flags as i32,
+            });
+        }
+        let texture_name =
+            chunk
+                .texture_names
+                .get(index)
+                .cloned()
+                .ok_or(VolitionError::UnexpectedValue {
+                    desc: "Texture index is out of range",
+                    got: data.index as i32,
+                })?;
+
         let mut vbox = VBoxContainer::new_alloc();
         vbox.set_h_size_flags(SizeFlags::EXPAND_FILL);
 
@@ -109,8 +161,7 @@ impl UiTextureEntry {
         ui_field.set_text(format!("Field {idx}: TODO").as_str());
         vbox.add_child(&ui_field);
 
-        let texture_name = &chunk.texture_names[data.index as usize];
-        let ui_texture = UiTextField::new_read_only("Texture:", texture_name);
+        let ui_texture = UiTextField::new_read_only("Texture:", texture_name.as_str());
         vbox.add_child(&ui_texture);
 
         let ui_flags = UiTextField::new_read_only("Flags:", format!("{:#6X}", data.flags).as_str());
@@ -125,6 +176,43 @@ impl UiTextureEntry {
 
         this.set_h_size_flags(SizeFlags::EXPAND_FILL);
         this.add_child(&vbox);
-        this
+        Ok(Some(this))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn geometry() -> v_types::ChunkGeometry {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../project/tests/fixtures/synthetic_chunk.chunk_pc");
+        let bytes = std::fs::read(path).unwrap();
+        v_types::Chunk::from_bytes(&bytes)
+            .unwrap()
+            .static_geometry()
+            .unwrap()
+    }
+
+    #[test]
+    fn invalid_material_index_is_an_error() {
+        let error = material_at(&geometry(), 0).unwrap_err();
+        assert!(error.to_string().contains("Material index"));
+    }
+
+    #[test]
+    fn invalid_texture_index_is_an_error() {
+        let entry = v_types::MaterialTextureEntry { index: 0, flags: 0 };
+        let error = UiTextureEntry::new(0, &entry, &geometry()).unwrap_err();
+        assert!(error.to_string().contains("Texture index"));
+    }
+
+    #[test]
+    fn unused_texture_entries_are_skipped() {
+        let entry = v_types::MaterialTextureEntry::placeholder();
+        assert!(UiTextureEntry::new(0, &entry, &geometry())
+            .unwrap()
+            .is_none());
     }
 }

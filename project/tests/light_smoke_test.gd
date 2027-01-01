@@ -127,6 +127,14 @@ func run() -> void:
 	check(empty == 0, "fixture produced empty mesh surfaces")
 	check(pickers == objects.size(), "not every object has a picker")
 
+	var lights_before_invalid_drops = lights.size()
+	editor.on_files_dropped(PackedStringArray())
+	editor.on_files_dropped(PackedStringArray([FIXTURE, FIXTURE]))
+	await frames(3)
+	var lights_after_invalid_drops: Array = []
+	collect_class(editor, "Sr2Light", lights_after_invalid_drops)
+	check(lights_after_invalid_drops.size() == lights_before_invalid_drops, "invalid file drops changed the open chunk")
+
 	if lights.size() < 2 or objects.is_empty():
 		await finish()
 		return
@@ -155,6 +163,16 @@ func run() -> void:
 	source = await reopen(0)
 	var source_state := inspector_state(source)
 	check(text_edit(source, "set_light_name").text == "phase1_copied", "inspector did not refresh after editing")
+
+	source.set_number(NAN, 3)
+	source.set_number(-1.0, 3)
+	source.set_integer(NAN, 0)
+	source.set_keyframes("0.1, NaN, 0.5")
+	await frames(2)
+	source = await reopen(0)
+	var after_invalid_input := inspector_state(source)
+	check(after_invalid_input.spins == source_state.spins, "invalid numeric input changed light data")
+	check(after_invalid_input.edits == source_state.edits, "invalid keyframes changed light data")
 	editor.copy_light_params()
 
 	var target := await reopen(1)

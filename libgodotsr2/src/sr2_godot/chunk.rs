@@ -19,9 +19,9 @@ use v_types::{ChunkMeshBuffer, LightBlock, MeshBufferType, VolitionError};
 use crate::editor::RenderLayer;
 
 use super::{
-    aabb::build_bbox_mesh, godot_vec_to_sr2, mesh::surface_is_valid, object::parse_objects,
-    sr2_vec_to_godot, transform_light_data_to_parent, Sr2Light, Sr2LightData, Sr2Mesh,
-    Sr2MeshInstance, Sr2Object, WorldCollision,
+    aabb::build_bbox_mesh, godot_vec_to_sr2, object::parse_objects, sr2_vec_to_godot,
+    transform_light_data_to_parent, Sr2Light, Sr2LightData, Sr2Mesh, Sr2MeshInstance, Sr2Object,
+    WorldCollision,
 };
 
 fn cpu_chunk_path(input: PathBuf) -> Result<PathBuf, VolitionError> {
@@ -43,6 +43,32 @@ fn companion_paths(cpu_path: &Path) -> [PathBuf; 3] {
         cpu_path.with_extension("peg_pc"),
         cpu_path.with_extension("g_peg_pc"),
     ]
+}
+
+struct ChunkPaths {
+    cpu: PathBuf,
+    companions: [PathBuf; 3],
+}
+
+impl ChunkPaths {
+    fn new(input: PathBuf) -> Result<Self, VolitionError> {
+        let cpu = cpu_chunk_path(input)?;
+        let companions = companion_paths(&cpu);
+        Ok(Self { cpu, companions })
+    }
+}
+
+fn object_placement<'a>(
+    geometry: &'a v_types::ChunkGeometry,
+    object: &super::object::ChunkObject,
+) -> Result<&'a v_types::ChunkPlacement, VolitionError> {
+    geometry
+        .placements
+        .get(object.idx_mesh_inst as usize)
+        .ok_or(VolitionError::UnexpectedValue {
+            desc: "Object placement index is out of range",
+            got: i32::try_from(object.idx_mesh_inst).unwrap_or(i32::MAX),
+        })
 }
 
 /// This [Node] is the Godot-representation of the entire SR2 Chunk, including CPU/GPU chunkfiles and the peg file.
@@ -118,8 +144,11 @@ impl Chunk {
 
 impl Chunk {
     pub fn new<P: Into<PathBuf>>(filepath: P) -> Result<Gd<Self>, VolitionError> {
-        let cpu_path = cpu_chunk_path(filepath.into())?;
-        let gpu_path = cpu_path.with_extension("g_chunk_pc");
+        let ChunkPaths {
+            cpu: cpu_path,
+            companions,
+        } = ChunkPaths::new(filepath.into())?;
+        let gpu_path = &companions[0];
 
         let bytes = std::fs::read(&cpu_path)?;
         let data = v_types::Chunk::from_bytes(&bytes)?;
@@ -127,9 +156,8 @@ impl Chunk {
         let (lights, light_block) = light_nodes(&data)?;
 
         if gpu_path.exists() {
-            load_gpu_buffers(&gpu_path, &mut geometry.mesh_buffers)?;
+            load_gpu_buffers(gpu_path, &mut geometry.mesh_buffers)?;
         }
-        validate_mesh_buffers(&geometry)?;
 
         let mut chunk_bbox = MeshInstance3D::new_alloc();
         chunk_bbox.set_mesh(&build_bbox_mesh(
@@ -140,30 +168,20 @@ impl Chunk {
 
         let world_collision = WorldCollision::from_bytes(&geometry.collision_data)?;
 
-        let buffer = selected_mesh_buffer(&geometry);
-        let meshes = match buffer {
-            Some(buffer) => geometry
-                .meshes
-                .iter()
-                .map(|mesh| Sr2Mesh::from_sr2(mesh, buffer))
-                .collect(),
-            None if geometry.meshes.is_empty() => Vec::new(),
-            None => {
-                return Err(VolitionError::UnexpectedValue {
-                    desc: "Chunk has meshes but no mesh buffers",
-                    got: 0,
-                });
-            }
-        };
+        let meshes = geometry
+            .meshes
+            .iter()
+            .map(|mesh| Sr2Mesh::from_sr2(mesh, &geometry.mesh_buffers))
+            .collect::<Result<Vec<_>, _>>()?;
 
         let objects = parse_objects(&geometry.remaining_data, data.header.num_objects as usize)?
             .into_iter()
             .map(|object| {
-                let placement = &geometry.placements[object.idx_mesh_inst as usize];
-                let mesh_inst = Sr2MeshInstance::from_sr2(placement, &meshes);
-                Sr2Object::from_sr2(object, mesh_inst)
+                let placement = object_placement(&geometry, &object)?;
+                let mesh_inst = Sr2MeshInstance::from_sr2(placement, &meshes)?;
+                Ok(Sr2Object::from_sr2(object, mesh_inst))
             })
-            .collect();
+            .collect::<Result<Vec<_>, VolitionError>>()?;
 
         let this = Gd::from_init_fn(|base| Self {
             data,
@@ -564,63 +582,6 @@ fn light_nodes(
     Ok((lights, Some(light_block)))
 }
 
-fn selected_mesh_buffer(geometry: &v_types::ChunkGeometry) -> Option<&ChunkMeshBuffer> {
-    geometry
-        .mesh_buffers
-        .iter()
-        .find(|buffer| buffer.header.mesh_type == MeshBufferType::Gpu as i16)
-        .or_else(|| geometry.mesh_buffers.first())
-}
-
-fn validate_mesh_buffers(geometry: &v_types::ChunkGeometry) -> Result<(), VolitionError> {
-    let Some(buffer) = selected_mesh_buffer(geometry) else {
-        if geometry.meshes.is_empty() {
-            return Ok(());
-        }
-        return Err(VolitionError::UnexpectedValue {
-            desc: "Chunk has meshes but no mesh buffers",
-            got: 0,
-        });
-    };
-
-    let has_surfaces = geometry.meshes.iter().any(|mesh| {
-        mesh.mesh_surfaces
-            .as_ref()
-            .is_some_and(|surfaces| !surfaces.is_empty())
-            || mesh
-                .shadow_mesh_surfaces
-                .as_ref()
-                .is_some_and(|surfaces| !surfaces.is_empty())
-    });
-    if has_surfaces && (buffer.vertex_data.is_empty() || buffer.indices.is_empty()) {
-        return Err(VolitionError::UnexpectedValue {
-            desc: "Selected mesh buffer has no vertex/index data; provide the matching .g_chunk_pc companion",
-            got: buffer.header.mesh_type as i32,
-        });
-    }
-
-    for (mesh_index, mesh) in geometry.meshes.iter().enumerate() {
-        for (shadow, surfaces) in [
-            (false, &mesh.mesh_surfaces),
-            (true, &mesh.shadow_mesh_surfaces),
-        ] {
-            let Some(surfaces) = surfaces else {
-                continue;
-            };
-            for surface in surfaces {
-                let invalid_primitive = !shadow && surface.num_indices < 3;
-                if invalid_primitive || !surface_is_valid(buffer, surface) {
-                    return Err(VolitionError::UnexpectedValue {
-                        desc: "Mesh surface references invalid vertex/index data",
-                        got: i32::try_from(mesh_index).unwrap_or(i32::MAX),
-                    });
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 fn load_gpu_buffers(path: &Path, buffers: &mut [ChunkMeshBuffer]) -> Result<(), VolitionError> {
     let mut reader = BufReader::new(File::open(path)?);
 
@@ -668,6 +629,7 @@ fn seek_align<R: Seek>(reader: &mut R, alignment: u64) -> Result<(), VolitionErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sr2_godot::mesh::{buffer_for_header, validate_mesh};
     use v_types::{Light, Vector};
 
     fn fixture(relative: &str) -> PathBuf {
@@ -682,6 +644,13 @@ mod tests {
         chunk.static_geometry().unwrap()
     }
 
+    fn validate_mesh_buffers(geometry: &v_types::ChunkGeometry) -> Result<(), VolitionError> {
+        geometry
+            .meshes
+            .iter()
+            .try_for_each(|mesh| validate_mesh(mesh, &geometry.mesh_buffers))
+    }
+
     #[test]
     fn resolves_cpu_and_companion_paths() {
         let cpu = cpu_chunk_path(PathBuf::from("chunk.chunk_pc")).unwrap();
@@ -690,6 +659,12 @@ mod tests {
             assert_eq!(
                 cpu_chunk_path(PathBuf::from(input)).unwrap(),
                 PathBuf::from("chunk.chunk_pc")
+            );
+            let paths = ChunkPaths::new(PathBuf::from(input)).unwrap();
+            assert_eq!(paths.cpu, PathBuf::from("chunk.chunk_pc"));
+            assert_eq!(
+                paths.companions,
+                companion_paths(Path::new("chunk.chunk_pc"))
             );
         }
         assert_eq!(
@@ -714,9 +689,31 @@ mod tests {
     fn cpu_only_buffer_is_valid() {
         let path = fixture("project/tests/fixtures/synthetic_chunk.chunk_pc");
         let mut geometry = read_geometry(&path);
-        geometry
+        let cpu_buffer = geometry
             .mesh_buffers
-            .retain(|buffer| buffer.header.mesh_type == MeshBufferType::Cpu as i16);
+            .iter()
+            .find(|buffer| buffer.header.mesh_type == MeshBufferType::Cpu as i16)
+            .unwrap()
+            .clone();
+        for buffer in &mut geometry.mesh_buffers {
+            buffer.header.mesh_type = MeshBufferType::Cpu as i16;
+            buffer.vertex_headers = cpu_buffer.vertex_headers.clone();
+            buffer.vertex_data = cpu_buffer.vertex_data.clone();
+            buffer.indices = cpu_buffer.indices.clone();
+        }
+        validate_mesh_buffers(&geometry).unwrap();
+    }
+
+    #[test]
+    fn populated_cpu_buffer_is_used_when_gpu_is_missing() {
+        let path = fixture("project/tests/fixtures/synthetic_chunk.chunk_pc");
+        let mut geometry = read_geometry(&path);
+        for mesh in &mut geometry.meshes {
+            mesh.mesh_header.as_mut().unwrap().ptr_08 = 1;
+            if let Some(header) = mesh.shadow_mesh_header.as_mut() {
+                header.ptr_08 = 1;
+            }
+        }
         validate_mesh_buffers(&geometry).unwrap();
     }
 
@@ -778,6 +775,58 @@ mod tests {
         let result = load_gpu_buffers(&temp_path, &mut geometry.mesh_buffers);
         let _ = std::fs::remove_file(&temp_path);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn mesh_headers_select_ordinary_and_shadow_buffers() {
+        let path = fixture("project/tests/fixtures/synthetic_chunk.chunk_pc");
+        let mut geometry = read_geometry(&path);
+        load_gpu_buffers(
+            &path.with_extension("g_chunk_pc"),
+            &mut geometry.mesh_buffers,
+        )
+        .unwrap();
+        let mesh = &geometry.meshes[0];
+        let (ordinary_index, ordinary) =
+            buffer_for_header(&geometry.mesh_buffers, mesh.mesh_header.as_ref()).unwrap();
+        let (shadow_index, shadow) =
+            buffer_for_header(&geometry.mesh_buffers, mesh.shadow_mesh_header.as_ref()).unwrap();
+        assert_eq!(ordinary_index, 0);
+        assert_eq!(shadow_index, 1);
+        assert_eq!(ordinary.header.mesh_type, MeshBufferType::Gpu as i16);
+        assert_eq!(shadow.header.mesh_type, MeshBufferType::Cpu as i16);
+        validate_mesh_buffers(&geometry).unwrap();
+    }
+
+    #[test]
+    fn invalid_mesh_buffer_mapping_is_rejected() {
+        let path = fixture("project/tests/fixtures/synthetic_chunk.chunk_pc");
+        let mut geometry = read_geometry(&path);
+        geometry.meshes[0].mesh_header.as_mut().unwrap().ptr_08 = 99;
+        let error = validate_mesh_buffers(&geometry).unwrap_err();
+        assert!(error.to_string().contains("valid vertex/index buffer"));
+    }
+
+    #[test]
+    fn invalid_object_placement_is_rejected() {
+        let path = fixture("project/tests/fixtures/synthetic_chunk.chunk_pc");
+        let geometry = read_geometry(&path);
+        let mut objects = parse_objects(&geometry.remaining_data, 1).unwrap();
+        objects[0].idx_mesh_inst = 99;
+        let error = object_placement(&geometry, &objects[0]).unwrap_err();
+        assert!(error.to_string().contains("placement index"));
+    }
+
+    #[test]
+    fn invalid_render_model_is_rejected() {
+        let path = fixture("project/tests/fixtures/synthetic_chunk.chunk_pc");
+        let geometry = read_geometry(&path);
+        for render_model in [-1, 99] {
+            let mut placement = geometry.placements[0].clone();
+            placement.render_model = render_model;
+            let error = Sr2MeshInstance::from_sr2(&placement, &[]).unwrap_err();
+            assert!(error.to_string().contains("render model index"));
+        }
     }
 
     fn test_light(x: f32) -> Light {

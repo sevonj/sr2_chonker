@@ -243,7 +243,8 @@ impl ChonkerEditor {
     #[func]
     fn on_files_dropped(&mut self, files: PackedStringArray) {
         if files.len() != 1 {
-            godot_warn!("Dropped too many files!")
+            godot_warn!("Expected exactly one file, got {}", files.len());
+            return;
         }
         if let Err(e) = self.load_chunk(files[0].to_string()) {
             godot_error!("{e}");
@@ -298,9 +299,10 @@ impl ChonkerEditor {
         let Some(chunk) = self.edited_chunk.clone() else {
             return;
         };
-        self.ui_inspector
-            .bind_mut()
-            .set_inspector(MaterialInspector::new(chunk, index as usize));
+        match MaterialInspector::new(chunk, index as usize) {
+            Ok(inspector) => self.ui_inspector.bind_mut().set_inspector(inspector),
+            Err(error) => godot_warn!("{error}"),
+        }
     }
 
     #[func]

@@ -64,6 +64,10 @@ impl LightInspector {
             return;
         };
         let value = value as f32;
+        if let Err(message) = validate_number(field, value) {
+            godot_warn!("{message}");
+            return;
+        }
         match field {
             FIELD_POSITION_X => data.data.position.x = value,
             FIELD_POSITION_Y => data.data.position.y = value,
@@ -109,7 +113,10 @@ impl LightInspector {
         let Some(mut data) = self.chunk.bind().light_data(self.light_index) else {
             return;
         };
-        let value = value as i64;
+        let Some(value) = finite_i64(value) else {
+            godot_warn!("Light integer values must be finite and fit in i64");
+            return;
+        };
         match field {
             FIELD_UNK_0X18 => {
                 let Ok(value) = u32::try_from(value) else {
@@ -146,6 +153,13 @@ impl LightInspector {
 
     #[func]
     fn set_color(&mut self, color: Color) {
+        if ![color.r, color.g, color.b]
+            .into_iter()
+            .all(|component| component.is_finite())
+        {
+            godot_warn!("Light color components must be finite");
+            return;
+        }
         let Some(mut data) = self.chunk.bind().light_data(self.light_index) else {
             return;
         };
@@ -743,6 +757,28 @@ fn rotation_from_euler(euler: [f32; 3]) -> [f32; 9] {
     ]
 }
 
+fn validate_number(field: u32, value: f32) -> Result<(), &'static str> {
+    if !value.is_finite() {
+        return Err("Light numeric values must be finite");
+    }
+    if matches!(
+        field,
+        FIELD_INNER_RADIUS | FIELD_OUTER_RADIUS | FIELD_FADE_DISTANCE
+    ) && value < 0.0
+    {
+        return Err("Light radii and fade distance must be nonnegative");
+    }
+    Ok(())
+}
+
+fn finite_i64(value: f64) -> Option<i64> {
+    const UPPER_BOUND: f64 = 9_223_372_036_854_775_808.0;
+    if !value.is_finite() || value < -UPPER_BOUND || value >= UPPER_BOUND {
+        return None;
+    }
+    Some(value as i64)
+}
+
 fn format_list<T: ToString>(values: &[T]) -> String {
     values
         .iter()
@@ -756,7 +792,13 @@ fn parse_float_list(text: &str) -> Option<Vec<f32>> {
         return Some(Vec::new());
     }
     text.split(',')
-        .map(|value| value.trim().parse::<f32>().ok())
+        .map(|value| {
+            value
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|value| value.is_finite())
+        })
         .collect()
 }
 
@@ -767,4 +809,39 @@ fn parse_u16_list(text: &str) -> Option<Vec<u16>> {
     text.split(',')
         .map(|value| value.trim().parse::<u16>().ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn number_validation_rejects_non_finite_and_negative_spatial_values() {
+        assert!(validate_number(FIELD_POSITION_X, f32::NAN).is_err());
+        assert!(validate_number(FIELD_POSITION_X, f32::INFINITY).is_err());
+        assert!(validate_number(FIELD_INNER_RADIUS, -1.0).is_err());
+        assert!(validate_number(FIELD_OUTER_RADIUS, -1.0).is_err());
+        assert!(validate_number(FIELD_FADE_DISTANCE, -1.0).is_err());
+        assert!(validate_number(FIELD_POSITION_X, -1.0).is_ok());
+        assert!(validate_number(FIELD_INNER_RADIUS, 0.0).is_ok());
+    }
+
+    #[test]
+    fn integer_conversion_rejects_non_finite_and_out_of_range_values() {
+        assert_eq!(finite_i64(42.0), Some(42));
+        assert!(finite_i64(f64::NAN).is_none());
+        assert!(finite_i64(f64::INFINITY).is_none());
+        assert!(finite_i64(9_223_372_036_854_775_808.0).is_none());
+    }
+
+    #[test]
+    fn float_lists_require_finite_numbers() {
+        assert_eq!(
+            parse_float_list("1, -2.5, 3").unwrap(),
+            vec![1.0, -2.5, 3.0]
+        );
+        assert!(parse_float_list("1, NaN, 3").is_none());
+        assert!(parse_float_list("1, inf, 3").is_none());
+        assert!(parse_float_list("1, -inf, 3").is_none());
+    }
 }
