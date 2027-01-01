@@ -54,6 +54,23 @@ func browser_button(type_name: String, index: int) -> Button:
 		return null
 	return browser.get_child(index) as Button
 
+func button_named(node: Node, button_name: String) -> Button:
+	var buttons: Array = []
+	collect_class(node, "Button", buttons)
+	for button in buttons:
+		if button.name == button_name:
+			return button
+	return null
+
+func reload_fixture() -> void:
+	if editor.is_dirty():
+		editor.request_reload()
+		await frames(2)
+		editor.on_unsaved_discard()
+		await frames(6)
+	else:
+		await open_fixture()
+
 func finish() -> void:
 	print("INTERACTION_SMOKE failures=", failures.size())
 	editor.queue_free()
@@ -234,6 +251,116 @@ func test_gizmo_cancel_on_inspector_edit() -> void:
 	await frames(3)
 	check(light.global_position.distance_to(original) < 0.05, "drag cancelled by paste was committed on mouse release")
 
+func test_parent_tools() -> void:
+	await reload_fixture()
+	var objects: Array = []
+	var lights: Array = []
+	collect_class(editor, "Sr2Object", objects)
+	collect_class(editor, "Sr2Light", lights)
+	check(objects.size() == 1 and lights.size() == 2, "parent-tools fixture is incomplete")
+	if objects.is_empty() or lights.size() < 2:
+		return
+	var light = lights[0]
+	var object_mesh = objects[0].get_node_or_null("mesh") as Node3D
+	check(object_mesh != null, "parent-tools object mesh is missing")
+	if object_mesh == null:
+		return
+
+	inspect_light_at(0)
+	await frames(3)
+	var inspector = current_inspector("LightInspector")
+	check(inspector != null, "parent-tools inspector is missing")
+	if inspector == null:
+		return
+	check(button_named(inspector, "pick_parent") != null, "3D parent pick button is missing")
+	check(button_named(inspector, "recenter_to_parent") != null, "parent-origin button is missing")
+
+	# Recenter a parented light to the object origin.
+	inspector.set_parent(1)
+	await frames(4)
+	inspector = current_inspector("LightInspector")
+	if inspector == null:
+		return
+	inspector.set_number(2.0, 0)
+	inspector.set_number(3.0, 1)
+	inspector.set_number(4.0, 2)
+	await frames(2)
+	inspector.recenter_to_parent()
+	await frames(4)
+	check(light.get_parent() == object_mesh, "parented light is not under the requested object")
+	check(light.position.length() < 0.001, "recenter did not zero the parent-relative position")
+	check(light.global_position.distance_to(object_mesh.global_position) < 0.001, "recenter did not reach the parent origin")
+
+	# The same action uses the world origin for an unparented light.
+	inspector = current_inspector("LightInspector")
+	if inspector == null:
+		return
+	inspector.set_parent(0)
+	await frames(4)
+	inspector = current_inspector("LightInspector")
+	if inspector == null:
+		return
+	inspector.set_number(2.0, 0)
+	inspector.set_number(3.0, 1)
+	inspector.set_number(4.0, 2)
+	await frames(2)
+	inspector.recenter_to_parent()
+	await frames(4)
+	check(light.global_position.length() < 0.001, "unparented recenter did not reach the world origin")
+
+	# Pick the object in 3D and preserve the light's global transform.
+	inspect_light_at(0)
+	await frames(3)
+	inspector = current_inspector("LightInspector")
+	if inspector == null:
+		return
+	var before = light.global_transform
+	inspector.pick_parent()
+	await frames(2)
+	check(editor.parent_pick_active(), "3D parent pick did not enter pipette mode")
+	var rig = first_of_class(editor, "CameraRigOrbit")
+	var camera = first_of_class(editor, "Camera3D")
+	check(rig != null and camera != null, "parent-tools camera is missing")
+	if rig == null or camera == null:
+		return
+	rig.set_process(false)
+	# This synthetic object uses the Unknown render layer. Include all layers
+	# so the normal visibility predicate does not reject the test target.
+	camera.set_cull_mask(0xFFFFFFFF)
+	var origin = object_mesh.global_position
+	var pick_point = origin + Vector3(-0.25, 0.25, 0.0)
+	camera.global_position = pick_point + Vector3(0.0, 0.0, 10.0)
+	camera.look_at(pick_point, Vector3.UP)
+	await frames(3)
+	await physics_frame
+	var screen = camera.unproject_position(pick_point)
+	rig.emit_signal("viewport_clicked", screen)
+	await frames(4)
+	check(not editor.parent_pick_active(), "parent pick did not finish after an object click")
+	check(light.get_parent() == object_mesh, "3D parent pick did not assign the clicked object")
+	check(light.global_position.distance_to(before.origin) < 0.01, "3D parent pick changed the global position")
+
+	# Escape cancels a later pick without changing the existing parent.
+	inspector = current_inspector("LightInspector")
+	if inspector != null:
+		inspector.pick_parent()
+		await frames(2)
+		check(editor.parent_pick_active(), "second parent pick did not start")
+		var escape = InputEventKey.new()
+		escape.keycode = KEY_ESCAPE
+		escape.physical_keycode = KEY_ESCAPE
+		escape.pressed = true
+		Input.parse_input_event(escape)
+		await frames(2)
+		var release = InputEventKey.new()
+		release.keycode = KEY_ESCAPE
+		release.physical_keycode = KEY_ESCAPE
+		release.pressed = false
+		Input.parse_input_event(release)
+		await frames(2)
+		check(not editor.parent_pick_active(), "Escape did not cancel parent pick")
+		check(light.get_parent() == object_mesh, "Escape changed the existing parent")
+
 func run() -> void:
 	root.size = Vector2i(1280, 720)
 	await frames(2)
@@ -244,4 +371,5 @@ func run() -> void:
 	await test_picking_fallback()
 	await test_selection_and_inspector()
 	await test_gizmo_cancel_on_inspector_edit()
+	await test_parent_tools()
 	await finish()

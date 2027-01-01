@@ -63,6 +63,7 @@ pub struct ChonkerEditor {
     edited_chunk: Option<Gd<Chunk>>,
     selected: Option<SelectionTarget>,
     light_clipboard: Option<LightParamsClipboard>,
+    parent_pick: Option<LightId>,
     bbox_object: Option<usize>,
     hovered: Option<SelectionTarget>,
 
@@ -101,6 +102,7 @@ impl INode for ChonkerEditor {
             edited_chunk: None,
             selected: None,
             light_clipboard: None,
+            parent_pick: None,
             bbox_object: None,
             hovered: None,
 
@@ -159,7 +161,12 @@ impl INode for ChonkerEditor {
         let physical_keycode = event.get_physical_keycode();
         let ctrl_pressed = event.is_ctrl_pressed();
         let shift_pressed = event.is_shift_pressed();
+        let escape_pressed = keycode == Key::ESCAPE || physical_keycode == Key::ESCAPE;
         if self.shortcut_input_blocked() {
+            return;
+        }
+        if escape_pressed && self.parent_pick.is_some() {
+            self.cancel_parent_pick();
             return;
         }
         if ctrl_pressed && !shift_pressed && (keycode == Key::O || physical_keycode == Key::O) {
@@ -336,6 +343,7 @@ impl ChonkerEditor {
 
     #[func]
     fn on_light_edit_started(&mut self) {
+        self.cancel_parent_pick();
         self.scn_gizmo.bind_mut().cancel_drag();
     }
 
@@ -344,6 +352,7 @@ impl ChonkerEditor {
         if id != VIEWPORT_ADD_LIGHT_ID {
             return;
         }
+        self.cancel_parent_pick();
         self.scn_gizmo.bind_mut().cancel_drag();
         let Some(mut chunk) = self.edited_chunk.clone() else {
             return;
@@ -412,6 +421,14 @@ impl ChonkerEditor {
         if let Some(mut viewport) = self.base().get_viewport() {
             viewport.gui_release_focus();
         }
+        if let Some(light_id) = self.parent_pick {
+            let object_index = self.pick_object(position);
+            self.cancel_parent_pick();
+            if let Some(index) = object_index {
+                self.apply_parent_pick(light_id, index);
+            }
+            return;
+        }
         if self.scn_gizmo.bind().is_dragging() {
             return;
         }
@@ -432,6 +449,11 @@ impl ChonkerEditor {
 
     #[func]
     fn on_viewport_mouse_moved(&mut self, position: Vector2) {
+        if self.parent_pick.is_some() {
+            let target = self.pick_object(position).map(SelectionTarget::Object);
+            self.set_hovered(target);
+            return;
+        }
         let camera = self.scn_camera.bind().camera.clone();
         let gizmo_hovered = {
             let mut gizmo = self.scn_gizmo.bind_mut();
@@ -450,6 +472,9 @@ impl ChonkerEditor {
 
     #[func]
     fn on_viewport_mouse_released(&mut self, _position: Vector2) {
+        if self.parent_pick.is_some() {
+            return;
+        }
         let Some(outcome) = self.scn_gizmo.bind_mut().finish_drag() else {
             return;
         };
@@ -523,6 +548,7 @@ impl ChonkerEditor {
 
     #[func]
     fn deselect(&mut self) {
+        self.cancel_parent_pick();
         self.scn_gizmo.bind_mut().cancel_drag();
         if let Some(selected) = self.selected.take() {
             self.set_target_selected(selected, false);
@@ -534,6 +560,7 @@ impl ChonkerEditor {
     }
 
     fn duplicate_selected_light(&mut self) {
+        self.cancel_parent_pick();
         self.scn_gizmo.bind_mut().cancel_drag();
         let Some(SelectionTarget::Light(id)) = self.selected else {
             return;
@@ -565,6 +592,7 @@ impl ChonkerEditor {
 
     #[func]
     fn paste_light_params(&mut self) {
+        self.cancel_parent_pick();
         self.scn_gizmo.bind_mut().cancel_drag();
         let Some(SelectionTarget::Light(id)) = self.selected else {
             return;
@@ -583,6 +611,7 @@ impl ChonkerEditor {
     }
 
     fn delete_selected_light(&mut self) {
+        self.cancel_parent_pick();
         self.scn_gizmo.bind_mut().cancel_drag();
         let Some(SelectionTarget::Light(id)) = self.selected else {
             return;
@@ -651,6 +680,34 @@ impl ChonkerEditor {
     fn on_parent_selected(&mut self, index: u32) {
         self.inspect_object(index);
     }
+
+    #[func]
+    fn on_parent_pick_requested(&mut self, id: i64) {
+        let Ok(id) = u64::try_from(id) else {
+            return;
+        };
+        if self.selected != Some(SelectionTarget::Light(id))
+            || self
+                .edited_chunk
+                .as_ref()
+                .and_then(|chunk| chunk.bind().light_by_id(id))
+                .is_none()
+        {
+            godot_warn!("Cannot pick a parent for light {id}");
+            return;
+        }
+        if let Some(mut viewport) = self.base().get_viewport() {
+            viewport.gui_release_focus();
+        }
+        self.scn_gizmo.bind_mut().cancel_drag();
+        self.parent_pick = Some(id);
+        self.set_hovered(None);
+    }
+
+    #[func]
+    fn parent_pick_active(&self) -> bool {
+        self.parent_pick.is_some()
+    }
 }
 
 impl ChonkerEditor {
@@ -711,7 +768,34 @@ impl ChonkerEditor {
             "parent_selected",
             &Callable::from_object_method(&self.to_gd(), "on_parent_selected"),
         );
+        inspector.connect(
+            "parent_pick_requested",
+            &Callable::from_object_method(&self.to_gd(), "on_parent_pick_requested"),
+        );
         self.ui_inspector.bind_mut().set_inspector(inspector);
+    }
+
+    fn cancel_parent_pick(&mut self) {
+        if self.parent_pick.take().is_some() {
+            self.set_hovered(None);
+        }
+    }
+
+    fn apply_parent_pick(&mut self, light_id: LightId, object_index: usize) {
+        let Ok(parent) = i32::try_from(object_index) else {
+            godot_warn!("Parent object index is out of range: {object_index}");
+            return;
+        };
+        let Some(mut chunk) = self.edited_chunk.clone() else {
+            return;
+        };
+        if let Err(error) = chunk.bind_mut().set_light_parent(light_id, parent) {
+            godot_warn!("Could not set parent for light {light_id}: {error}");
+            self.refresh_light_inspector(light_id);
+            return;
+        }
+        self.select(SelectionTarget::Light(light_id));
+        self.refresh_light_inspector(light_id);
     }
 
     fn shortcut_input_blocked(&self) -> bool {
@@ -741,6 +825,9 @@ impl ChonkerEditor {
     }
 
     fn viewport_shortcut_allowed(&self) -> bool {
+        if self.parent_pick.is_some() {
+            return false;
+        }
         if !self.mouse_is_over_viewport() {
             return false;
         }
@@ -859,6 +946,7 @@ impl ChonkerEditor {
     }
 
     fn select(&mut self, target: SelectionTarget) {
+        self.cancel_parent_pick();
         self.scn_gizmo.bind_mut().cancel_drag();
         if self.selected == Some(target) {
             self.sync_browser_selection(target);
@@ -919,6 +1007,26 @@ impl ChonkerEditor {
             }
         });
         let mut label = self.hovered_label.clone();
+        if self.parent_pick.is_some() {
+            let text = match self.hovered {
+                Some(SelectionTarget::Object(index)) => self
+                    .object_at(index)
+                    .map(|object| {
+                        let name = object.bind().name().to_string();
+                        if name.is_empty() {
+                            format!("Object {index}")
+                        } else {
+                            name
+                        }
+                    })
+                    .map(|name| format!("Parent: {name}"))
+                    .unwrap_or_else(|| "Pick parent object (Esc to cancel)".to_string()),
+                _ => "Pick parent object (Esc to cancel)".to_string(),
+            };
+            label.set_text(text.as_str());
+            label.set_visible(true);
+            return;
+        }
         if let Some(name) = name {
             label.set_text(name.as_str());
             label.set_visible(true);
@@ -1011,6 +1119,17 @@ impl ChonkerEditor {
     }
 
     fn pick_target(&self, position: Vector2) -> Option<SelectionTarget> {
+        self.pick_target_impl(position, false)
+    }
+
+    fn pick_object(&self, position: Vector2) -> Option<usize> {
+        match self.pick_target_impl(position, true) {
+            Some(SelectionTarget::Object(index)) => Some(index),
+            _ => None,
+        }
+    }
+
+    fn pick_target_impl(&self, position: Vector2, object_only: bool) -> Option<SelectionTarget> {
         let chunk = self.edited_chunk.clone()?;
         let camera = self.scn_camera.bind().camera.clone();
         let cull_mask = camera.get_cull_mask();
@@ -1023,13 +1142,17 @@ impl ChonkerEditor {
         let mut query = PhysicsRayQueryParameters3D::new_gd();
         query.set_from(from);
         query.set_to(to);
-        let mut pick_mask = OBJECT_PICK_COLLISION_LAYER | LIGHT_PICK_COLLISION_LAYER;
+        let mut pick_mask = if object_only {
+            OBJECT_PICK_COLLISION_LAYER
+        } else {
+            OBJECT_PICK_COLLISION_LAYER | LIGHT_PICK_COLLISION_LAYER
+        };
         if !camera.get_cull_mask_value(RenderLayer::Common.layer_number() as i32)
             && !camera.get_cull_mask_value(RenderLayer::Unknown.layer_number() as i32)
         {
             pick_mask &= !OBJECT_PICK_COLLISION_LAYER;
         }
-        if !camera.get_cull_mask_value(RenderLayer::Lights.layer_number() as i32) {
+        if !object_only && !camera.get_cull_mask_value(RenderLayer::Lights.layer_number() as i32) {
             pick_mask &= !LIGHT_PICK_COLLISION_LAYER;
         }
         if pick_mask == 0 {
@@ -1065,7 +1188,9 @@ impl ChonkerEditor {
                 .and_then(|value| value.try_to::<Gd<Node>>().ok());
             if let Some(collider) = collider {
                 if let Some(target) = self.selection_from_collider(&collider, &chunk, cull_mask) {
-                    return Some(target);
+                    if !object_only || matches!(target, SelectionTarget::Object(_)) {
+                        return Some(target);
+                    }
                 }
             }
             excluded.push(rid);
@@ -1461,6 +1586,7 @@ impl ChonkerEditor {
     }
 
     fn unload_chunk(&mut self) {
+        self.cancel_parent_pick();
         self.pending_action = None;
         let mut context_menu = self.viewport_context_menu.clone();
         context_menu.hide();

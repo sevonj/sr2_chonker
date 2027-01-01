@@ -333,6 +333,25 @@ impl Chunk {
         self.update_light(id, data)
     }
 
+    /// Changes a light's parent while preserving its global transform.
+    pub fn set_light_parent(
+        &mut self,
+        id: LightId,
+        parent_object_idx: i32,
+    ) -> Result<(), VolitionError> {
+        let mut data = self.light_data(id).ok_or_else(|| missing_light(id))?;
+        data.data.parent_object_idx = parent_object_idx;
+        self.update_light(id, data)
+    }
+
+    /// Moves a light to its parent's origin, or to the world origin when it is
+    /// unparented, without changing its orientation or other parameters.
+    pub fn recenter_light(&mut self, id: LightId) -> Result<(), VolitionError> {
+        let mut data = self.light_data(id).ok_or_else(|| missing_light(id))?;
+        data.data.position = godot_vec_to_sr2(&Vector3::ZERO);
+        self.update_light(id, data)
+    }
+
     pub fn rotate_light(
         &mut self,
         id: LightId,

@@ -61,6 +61,9 @@ impl LightInspector {
     fn parent_selected(idx: u32);
 
     #[signal]
+    fn parent_pick_requested(id: i64);
+
+    #[signal]
     fn edit_started();
 
     #[func]
@@ -227,6 +230,25 @@ impl LightInspector {
         };
         self.base_mut()
             .emit_signal("parent_selected", &[Variant::from(parent)]);
+    }
+
+    #[func]
+    fn pick_parent(&mut self) {
+        let id = self.light_id as i64;
+        self.base_mut()
+            .emit_signal("parent_pick_requested", &[Variant::from(id)]);
+    }
+
+    #[func]
+    fn recenter_to_parent(&mut self) {
+        self.base_mut().emit_signal("edit_started", &[]);
+        if let Err(error) = self.chunk.bind_mut().recenter_light(self.light_id) {
+            godot_warn!("Could not recenter light {}: {error}", self.light_id);
+            return;
+        }
+        let id = self.light_id as i64;
+        self.base_mut()
+            .emit_signal("parent_changed", &[Variant::from(id)]);
     }
 
     #[func]
@@ -613,10 +635,41 @@ fn add_parent_row(
         &Callable::from_object_method(inspector, "select_parent"),
     );
 
-    let mut parent_controls = HBoxContainer::new_alloc();
+    let mut pick_button = Button::new_alloc();
+    pick_button.set_name("pick_parent");
+    pick_button.set_text("Pick 3D");
+    pick_button.set_tooltip_text(
+        "Click an object in the 3D viewport to use it as the parent (Esc cancels)",
+    );
+    pick_button.set_disabled(objects.is_empty());
+    pick_button.connect(
+        "pressed",
+        &Callable::from_object_method(inspector, "pick_parent"),
+    );
+
+    let mut recenter_button = Button::new_alloc();
+    recenter_button.set_name("recenter_to_parent");
+    recenter_button.set_text("Parent origin");
+    recenter_button.set_tooltip_text("Move this light to its parent origin");
+    recenter_button.connect(
+        "pressed",
+        &Callable::from_object_method(inspector, "recenter_to_parent"),
+    );
+
+    let mut selection_controls = HBoxContainer::new_alloc();
+    selection_controls.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    selection_controls.add_child(&button);
+    selection_controls.add_child(&select_button);
+
+    let mut action_controls = HBoxContainer::new_alloc();
+    action_controls.set_h_size_flags(SizeFlags::EXPAND_FILL);
+    action_controls.add_child(&pick_button);
+    action_controls.add_child(&recenter_button);
+
+    let mut parent_controls = VBoxContainer::new_alloc();
     parent_controls.set_h_size_flags(SizeFlags::EXPAND_FILL);
-    parent_controls.add_child(&button);
-    parent_controls.add_child(&select_button);
+    parent_controls.add_child(&selection_controls);
+    parent_controls.add_child(&action_controls);
     grid.add_child(&parent_controls);
 }
 
