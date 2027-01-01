@@ -11,15 +11,7 @@ use godot::prelude::*;
 pub mod editor;
 pub mod sr2_godot;
 
-struct HotReload;
+struct Chonker;
 
 #[gdextension]
-unsafe impl ExtensionLibrary for HotReload {
-    fn on_level_init(_level: InitLevel) {
-        println!("[Rust]      Init level {:?}", _level);
-    }
-
-    fn on_level_deinit(_level: InitLevel) {
-        println!("[Rust]      Deinit level {:?}", _level);
-    }
-}
+unsafe impl ExtensionLibrary for Chonker {}

@@ -6,12 +6,14 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-use godot::classes::Engine;
+use godot::classes::{Camera3D, Engine, Input};
 use godot::prelude::*;
 
-use godot::classes::{input::MouseMode, node::ProcessMode, InputEvent, InputEventMouseMotion};
+use godot::classes::{
+    input::MouseMode, node::ProcessMode, InputEvent, InputEventMouseButton, InputEventMouseMotion,
+};
 
-use godot::global::deg_to_rad;
+use godot::global::{deg_to_rad, MouseButton};
 
 use super::CameraCursorGizmo;
 
@@ -30,7 +32,7 @@ pub struct CameraRigOrbit {
     pub min_v_angle: f32,
 
     pivot: Gd<Node3D>,
-    camera: Gd<Camera3D>,
+    pub camera: Gd<Camera3D>,
     cursor_gizmo: Gd<CameraCursorGizmo>,
 
     distance: f32,
@@ -85,8 +87,51 @@ impl INode3D for CameraRigOrbit {
     fn unhandled_input(&mut self, event: Gd<InputEvent>) {
         if let Ok(event) = event.clone().try_cast::<InputEventMouseMotion>() {
             self.mouse_delta = event.get_relative();
+            if let Some(viewport) = self.base().get_viewport() {
+                let position = event.get_position();
+                if viewport.get_visible_rect().contains_point(position) {
+                    self.base_mut()
+                        .emit_signal("viewport_mouse_moved", &[position.to_variant()]);
+                }
+            }
+        }
+
+        if let Ok(event) = event.try_cast::<InputEventMouseButton>() {
+            if event.get_button_index() != MouseButton::LEFT {
+                return;
+            }
+            let position = event.get_position();
+            if !event.is_pressed() {
+                self.base_mut()
+                    .emit_signal("viewport_mouse_released", &[position.to_variant()]);
+                return;
+            }
+            if Input::singleton().is_action_pressed("camera_action") {
+                return;
+            }
+
+            let Some(viewport) = self.base().get_viewport() else {
+                return;
+            };
+            if !viewport.get_visible_rect().contains_point(position) {
+                return;
+            }
+            self.base_mut()
+                .emit_signal("viewport_clicked", &[position.to_variant()]);
         }
     }
+}
+
+#[godot_api]
+impl CameraRigOrbit {
+    #[signal]
+    fn viewport_clicked(position: Vector2);
+
+    #[signal]
+    fn viewport_mouse_moved(position: Vector2);
+
+    #[signal]
+    fn viewport_mouse_released(position: Vector2);
 }
 
 impl CameraRigOrbit {

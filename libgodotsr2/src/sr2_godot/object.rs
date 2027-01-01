@@ -6,39 +6,127 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-use godot::classes::mesh::PrimitiveType;
 use godot::prelude::*;
 
-use godot::classes::{ArrayMesh, Material, MeshInstance3D, SurfaceTool};
+use godot::classes::{Material, MeshInstance3D};
+use v_types::{util::read_u32_le, Vector, VolitionError};
 
-use super::sr2_aabb_to_godot;
+use crate::editor::RenderLayer;
 
-/// Corresponds to [sr2::Object]
-/// Name doesn't match, because "Object" is a thing in Godot already
+use super::aabb::build_bbox_mesh;
+use super::{sr2_aabb_to_godot, Sr2MeshInstance};
+
+const OBJECT_RECORD_SIZE: usize = 0x50;
+
+#[derive(Debug, Clone)]
+pub struct ChunkObject {
+    pub cull_box_min: Vector,
+    pub cull_box_max: Vector,
+    pub idx_mesh_inst: u32,
+    pub name: String,
+}
+
+fn buffer_too_small(need: usize, avail: usize) -> VolitionError {
+    VolitionError::BufferTooSmall {
+        for_what: "Chunk object records",
+        need,
+        avail,
+    }
+}
+
+pub fn parse_objects(data: &[u8], count: usize) -> Result<Vec<ChunkObject>, VolitionError> {
+    let mut objects = Vec::with_capacity(count);
+    let mut offset = 0_usize;
+
+    for _ in 0..count {
+        let end = offset
+            .checked_add(OBJECT_RECORD_SIZE)
+            .ok_or_else(|| buffer_too_small(usize::MAX, data.len()))?;
+        let record = data
+            .get(offset..end)
+            .ok_or_else(|| buffer_too_small(end, data.len()))?;
+        objects.push(ChunkObject {
+            cull_box_min: Vector::from_bytes(record)?,
+            cull_box_max: Vector::from_bytes(&record[0x10..])?,
+            idx_mesh_inst: read_u32_le(record, 0x40),
+            name: String::new(),
+        });
+        offset = end;
+    }
+
+    for object in &mut objects {
+        let tail = data
+            .get(offset..)
+            .ok_or_else(|| buffer_too_small(offset, data.len()))?;
+        let name_len = tail
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or(VolitionError::CStringRanOutOfBytes(tail.len()))?;
+        object.name = String::from_utf8_lossy(&tail[..name_len]).into_owned();
+        offset += name_len + 1;
+    }
+
+    Ok(objects)
+}
+
 #[derive(Debug, GodotClass)]
 #[class(no_init, base=Node)]
-pub struct CityObject {
-    data: sr2::Object,
+pub struct Sr2Object {
+    data: ChunkObject,
 
+    mesh_inst: Gd<Sr2MeshInstance>,
     cull_bbox: Gd<MeshInstance3D>,
     cull_bbox_mat: Gd<Material>,
+    bbox_selected: bool,
     //cull_bbox_mat_selected: Gd<Material>,
     base: Base<Node>,
 }
 
 #[godot_api]
-impl INode for CityObject {
+impl INode for Sr2Object {
     fn ready(&mut self) {
         self.setup_node();
     }
 }
 
-impl CityObject {
-    pub fn from_sr2(data: sr2::Object) -> Gd<Self> {
-        Gd::from_init_fn(|base| CityObject {
+impl Sr2Object {
+    pub fn name(&self) -> &str {
+        &self.data.name
+    }
+
+    pub fn focus_position(&self) -> Vector3 {
+        self.mesh_inst.get_global_position()
+    }
+
+    pub fn mesh_instance(&self) -> Gd<Sr2MeshInstance> {
+        self.mesh_inst.clone()
+    }
+
+    pub fn set_selected(&mut self, selected: bool) {
+        self.mesh_inst.bind_mut().set_selected(selected);
+    }
+
+    pub fn set_bbox_selected(&mut self, selected: bool) {
+        self.bbox_selected = selected;
+        let mut cull_bbox = self.cull_bbox.clone();
+        cull_bbox.set_layer_mask(if selected {
+            RenderLayer::SelectedBBox.mask()
+        } else {
+            RenderLayer::BBox.mask()
+        });
+    }
+
+    pub fn set_hovered(&mut self, hovered: bool) {
+        self.mesh_inst.bind_mut().set_hovered(hovered);
+    }
+
+    pub fn from_sr2(data: ChunkObject, mesh_inst: Gd<Sr2MeshInstance>) -> Gd<Self> {
+        Gd::from_init_fn(|base| Sr2Object {
             data,
+            mesh_inst,
             cull_bbox: MeshInstance3D::new_alloc(),
             cull_bbox_mat: load("res://assets/materials/mat_gizmo_bbox.tres"),
+            bbox_selected: false,
             //cull_bbox_mat_selected: load("res://assets/materials/mat_gizmo_bbox.tres"),
             base,
         })
@@ -48,59 +136,21 @@ impl CityObject {
         let mut cull_bbox = self.cull_bbox.clone();
         let (cullbox_min, cullbox_max) =
             sr2_aabb_to_godot(&self.data.cull_box_min, &self.data.cull_box_max);
-        let cullbox_size = cullbox_max - cullbox_min;
-        let cullbox_center = cullbox_min + cullbox_size / 2.0;
-        cull_bbox.set_position(cullbox_center);
         cull_bbox.set_mesh(&build_bbox_mesh(cullbox_min, cullbox_max));
         cull_bbox.set_material_override(&self.cull_bbox_mat);
+        cull_bbox.set_layer_mask(if self.bbox_selected {
+            RenderLayer::SelectedBBox.mask()
+        } else {
+            RenderLayer::BBox.mask()
+        });
         cull_bbox.set_name("cull_bbox");
-
         self.base_mut().add_child(&cull_bbox);
+
+        let mut mesh = self.mesh_inst.clone();
+        mesh.set_name("mesh");
+        self.base_mut().add_child(&mesh);
+
         let name = self.data.name.clone();
         self.base_mut().set_name(&name);
     }
-}
-
-fn build_bbox_mesh(min: Vector3, max: Vector3) -> Gd<ArrayMesh> {
-    let mut st = SurfaceTool::new_gd();
-
-    st.begin(PrimitiveType::LINES);
-
-    let a = min;
-    let b = Vector3::new(min.x, min.y, max.z);
-    let c = Vector3::new(min.x, max.y, max.z);
-    let d = Vector3::new(min.x, max.y, min.z);
-    let e = Vector3::new(max.x, min.y, min.z);
-    let f = Vector3::new(max.x, min.y, max.z);
-    let g = max;
-    let h = Vector3::new(max.x, max.y, min.z);
-
-    st.add_vertex(a);
-    st.add_vertex(b);
-    st.add_vertex(b);
-    st.add_vertex(c);
-    st.add_vertex(c);
-    st.add_vertex(d);
-    st.add_vertex(d);
-    st.add_vertex(a);
-
-    st.add_vertex(e);
-    st.add_vertex(f);
-    st.add_vertex(f);
-    st.add_vertex(g);
-    st.add_vertex(g);
-    st.add_vertex(h);
-    st.add_vertex(h);
-    st.add_vertex(e);
-
-    st.add_vertex(a);
-    st.add_vertex(e);
-    st.add_vertex(b);
-    st.add_vertex(f);
-    st.add_vertex(c);
-    st.add_vertex(g);
-    st.add_vertex(d);
-    st.add_vertex(h);
-
-    st.commit().unwrap()
 }

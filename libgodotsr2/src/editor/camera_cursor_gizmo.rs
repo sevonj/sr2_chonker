@@ -6,6 +6,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+use godot::classes::Input;
 use godot::prelude::*;
 
 use godot::classes::input::MouseMode;

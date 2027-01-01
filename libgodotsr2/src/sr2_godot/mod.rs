@@ -7,20 +7,23 @@
  */
 
 //! This module contains Godot-instanceable types that correspond to the bare SR2 types.
-//! Lossless conversion between the the two should eventually be implemented.
-//! This depends on [crate::sr2], but shouldn't depend on the editor.
+//! Lossless conversion between the two should eventually be implemented.
+//! This depends on `v_types`, but shouldn't depend on the editor.
 
 mod aabb;
 mod chunk;
+mod light;
+mod mesh;
 mod object;
 mod transform;
 mod vector;
 mod world_collision;
 
-pub use chunk::Chunk;
-pub use object::CityObject;
-pub use world_collision::WorldCollision;
-
-pub use aabb::{godot_aabb_to_sr2, sr2_aabb_to_godot};
-pub use transform::{godot_xform_to_sr2, sr2_xform_to_godot};
-pub use vector::{godot_vec_to_sr2, sr2_vec_to_godot};
+pub use aabb::*;
+pub use chunk::*;
+pub use light::*;
+pub use mesh::*;
+pub use object::*;
+pub use transform::*;
+pub use vector::*;
+pub use world_collision::*;

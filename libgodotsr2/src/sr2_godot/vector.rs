@@ -8,7 +8,7 @@
 
 use godot::builtin::Vector3;
 
-pub fn sr2_vec_to_godot(vector: &sr2::Vector) -> Vector3 {
+pub fn sr2_vec_to_godot(vector: &v_types::Vector) -> Vector3 {
     Vector3 {
         x: -vector.x,
         y: vector.y,
@@ -16,8 +16,8 @@ pub fn sr2_vec_to_godot(vector: &sr2::Vector) -> Vector3 {
     }
 }
 
-pub fn godot_vec_to_sr2(vector: &Vector3) -> sr2::Vector {
-    sr2::Vector {
+pub fn godot_vec_to_sr2(vector: &Vector3) -> v_types::Vector {
+    v_types::Vector {
         x: -vector.x,
         y: vector.y,
         z: vector.z,

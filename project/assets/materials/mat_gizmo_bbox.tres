@@ -1,6 +1,6 @@
-[gd_resource type="ShaderMaterial" load_steps=2 format=3 uid="uid://doaxqv65f6v38"]
+[gd_resource type="ShaderMaterial" format=3 uid="uid://doaxqv65f6v38"]
 
-[ext_resource type="Shader" path="res://assets/materials/shad_wireframe_minimal.gdshader" id="1_kyxld"]
+[ext_resource type="Shader" uid="uid://mx2wwx437aoo" path="res://assets/materials/shad_wireframe_minimal.gdshader" id="1_kyxld"]
 
 [resource]
 render_priority = 0

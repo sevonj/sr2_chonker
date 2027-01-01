@@ -1,16 +1,17 @@
 [configuration]
 entry_symbol = "gdext_rust_init"
-compatibility_minimum = 4.3
+compatibility_minimum = 4.8
 reloadable = true
 
 [libraries]
 linux.debug.x86_64 = "res://../libgodotsr2/target/debug/libgodotsr2.so"
-linux.release.x86_64 = "res://../libgodotsr2/target/release/libgodotsr2.so"
-windows.debug.x86_64 = "res://../libgodotsr2/target/debug/godotsr2.dll"
-windows.release.x86_64 = "res://../libgodotsr2/target/release/godotsr2.dll"
-macos.debug = "res://../libgodotsr2/target/debug.dylib"
-macos.release = "res://../libgodotsr2/target/release.dylib"
-macos.debug.arm64 = "res://../libgodotsr2/target/debug.dylib"
-macos.release.arm64 = "res://../libgodotsr2/target/release.dylib"
-web.debug.wasm32 = "res://../libgodotsr2/target/wasm32-unknown-emscripten/debug/hot_reload.wasm"
-web.release.wasm32 = "res://../libgodotsr2/target/wasm32-unknown-emscripten/release/hot_reload.wasm"
+linux.release.x86_64 = "res://../libgodotsr2/target/x86_64-unknown-linux-gnu/release/libgodotsr2.so"
+windows.debug.x86_64 = "res://../libgodotsr2/target/x86_64-pc-windows-gnu/debug/godotsr2.dll"
+windows.release.x86_64 = "res://../libgodotsr2/target/x86_64-pc-windows-gnu/release/godotsr2.dll"
+
+# macos.debug = "res://../libgodotsr2/target/debug.dylib"
+# macos.release = "res://../libgodotsr2/target/release.dylib"
+# macos.debug.arm64 = "res://../libgodotsr2/target/debug.dylib"
+# macos.release.arm64 = "res://../libgodotsr2/target/release.dylib"
+# web.debug.wasm32 = "res://../libgodotsr2/target/wasm32-unknown-emscripten/debug/hot_reload.wasm"
+# web.release.wasm32 = "res://../libgodotsr2/target/wasm32-unknown-emscripten/release/hot_reload.wasm"

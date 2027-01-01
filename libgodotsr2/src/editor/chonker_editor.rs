@@ -7,34 +7,92 @@
  */
 
 use godot::prelude::*;
-use std::fs::File;
-use std::io::BufReader;
+
+use std::path::PathBuf;
 
 use godot::classes::{
     control::{LayoutPreset, MouseFilter, SizeFlags},
-    HBoxContainer, MarginContainer, SubViewport, SubViewportContainer,
+    file_dialog::{Access, FileMode},
+    Control, FileDialog, HBoxContainer, InputEvent, InputEventKey, Label, MarginContainer,
+    MenuButton, Node, PanelContainer, PhysicsRayQueryParameters3D, PopupMenu, Shortcut, StyleBox,
+    SubViewport, SubViewportContainer, VBoxContainer,
+};
+use godot::global::Key;
+
+use super::materials::{MaterialBrowser, MaterialInspector};
+use super::ui::{BrowserTab, LightBrowser, LightInspector, ObjectBrowser, UiBrowser, UiInspector};
+use super::{
+    viewport_ui_root::ViewportUiRoot, CameraRigOrbit, Gizmo3D, GizmoDragResult, GizmoMode,
+    SceneGrid, ViewportCameraPanel,
+};
+use super::{RenderLayer, SceneAxisLines, ViewportVisibilityPanel};
+use crate::sr2_godot::{
+    Chunk, Sr2Light, Sr2LightData, Sr2Object, LIGHT_PICK_COLLISION_LAYER,
+    OBJECT_PICK_COLLISION_LAYER,
 };
 
-use super::{viewport_ui_root::ViewportUiRoot, CameraRigOrbit, SceneGrid, ViewportCameraPanel};
-use super::{SceneAxisLines, UiBrowserPanel};
-use crate::sr2_godot::Chunk;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionTarget {
+    Object(usize),
+    Light(usize),
+}
+
+const FILE_OPEN_ID: i32 = 0;
+const FILE_SAVE_AS_ID: i32 = 1;
+const FILE_CLOSE_ID: i32 = 2;
+const FILE_QUIT_ID: i32 = 3;
+const OPEN_ITEM_INDEX: i32 = 0;
+const SAVE_AS_ITEM_INDEX: i32 = 1;
+const CLOSE_ITEM_INDEX: i32 = 2;
+const QUIT_ITEM_INDEX: i32 = 3;
+const VIEWPORT_ADD_LIGHT_ID: i32 = 0;
+
+fn file_shortcut(key: Key, shift: bool) -> Gd<Shortcut> {
+    let mut event = InputEventKey::new_gd();
+    event.set_keycode(key);
+    event.set_pressed(true);
+    event.set_ctrl_pressed(true);
+    event.set_shift_pressed(shift);
+
+    let mut events = VarArray::new();
+    events.push(&event.to_variant());
+    let mut shortcut = Shortcut::new_gd();
+    shortcut.set_events(&events.upcast_any_array());
+    shortcut
+}
 
 /// The root [Node] of an
 #[derive(Debug, GodotClass)]
 #[class(base=Node)]
 pub struct ChonkerEditor {
     edited_chunk: Option<Gd<Chunk>>,
+    edited_chunk_path: Option<PathBuf>,
+    selected: Option<SelectionTarget>,
+    light_clipboard: Option<Sr2LightData>,
+    bbox_object: Option<usize>,
+    hovered: Option<SelectionTarget>,
 
     scn_camera: Gd<CameraRigOrbit>,
     scn_grid: Gd<SceneGrid>,
     scn_axis: Gd<SceneAxisLines>,
+    scn_gizmo: Gd<Gizmo3D>,
 
     ui_hbox: Gd<HBoxContainer>,
-    ui_browser: Gd<UiBrowserPanel>,
+    file_menu: Gd<MenuButton>,
+    add_light_menu: Gd<MenuButton>,
+    open_dialog: Gd<FileDialog>,
+    save_dialog: Gd<FileDialog>,
+    viewport_context_menu: Gd<PopupMenu>,
+    ui_browser: Gd<UiBrowser>,
+    object_browser: Option<Gd<ObjectBrowser>>,
+    light_browser: Option<Gd<LightBrowser>>,
+    ui_inspector: Gd<UiInspector>,
+    ui_inspector_content: Option<Gd<Control>>,
 
     viewport_margin: Gd<MarginContainer>,
     viewport_cont: Gd<SubViewportContainer>,
     viewport_ui: Gd<ViewportUiRoot>,
+    hovered_label: Gd<Label>,
     viewport: Gd<SubViewport>,
 
     base: Base<Node>,
@@ -45,17 +103,33 @@ impl INode for ChonkerEditor {
     fn init(base: Base<Self::Base>) -> Self {
         Self {
             edited_chunk: None,
+            edited_chunk_path: None,
+            selected: None,
+            light_clipboard: None,
+            bbox_object: None,
+            hovered: None,
 
             scn_camera: CameraRigOrbit::new_alloc(),
             scn_grid: SceneGrid::new_alloc(),
             scn_axis: SceneAxisLines::new_alloc(),
+            scn_gizmo: Gizmo3D::new_alloc(),
 
             ui_hbox: HBoxContainer::new_alloc(),
-            ui_browser: UiBrowserPanel::new_alloc(),
+            file_menu: MenuButton::new_alloc(),
+            add_light_menu: MenuButton::new_alloc(),
+            open_dialog: FileDialog::new_alloc(),
+            save_dialog: FileDialog::new_alloc(),
+            viewport_context_menu: PopupMenu::new_alloc(),
+            ui_browser: UiBrowser::new_alloc(),
+            object_browser: None,
+            light_browser: None,
+            ui_inspector: UiInspector::new_alloc(),
+            ui_inspector_content: None,
 
             viewport_margin: MarginContainer::new_alloc(),
             viewport_cont: SubViewportContainer::new_alloc(),
             viewport_ui: ViewportUiRoot::new_alloc(),
+            hovered_label: Label::new_alloc(),
             viewport: SubViewport::new_alloc(),
 
             base,
@@ -76,6 +150,92 @@ impl INode for ChonkerEditor {
             &Callable::from_object_method(&self.to_gd(), "on_files_dropped"),
         );
     }
+
+    fn input(&mut self, event: Gd<InputEvent>) {
+        let Ok(event) = event.try_cast::<InputEventKey>() else {
+            return;
+        };
+        if !event.is_pressed() || event.is_echo() {
+            return;
+        }
+        let keycode = event.get_keycode();
+        let physical_keycode = event.get_physical_keycode();
+        let ctrl_pressed = event.is_ctrl_pressed();
+        let shift_pressed = event.is_shift_pressed();
+        if ctrl_pressed && !shift_pressed && (keycode == Key::O || physical_keycode == Key::O) {
+            self.show_open_dialog();
+            return;
+        }
+        if ctrl_pressed && shift_pressed && (keycode == Key::S || physical_keycode == Key::S) {
+            self.show_save_dialog();
+            return;
+        }
+        if ctrl_pressed && !shift_pressed && (keycode == Key::W || physical_keycode == Key::W) {
+            self.unload_chunk();
+            return;
+        }
+        if ctrl_pressed && !shift_pressed && (keycode == Key::Q || physical_keycode == Key::Q) {
+            self.quit_application();
+            return;
+        }
+        if ctrl_pressed && !shift_pressed && (keycode == Key::C || physical_keycode == Key::C) {
+            if self.mouse_is_over_viewport() {
+                self.copy_light_params();
+            }
+            return;
+        }
+        if ctrl_pressed && !shift_pressed && (keycode == Key::V || physical_keycode == Key::V) {
+            if self.mouse_is_over_viewport() {
+                self.paste_light_params();
+            }
+            return;
+        }
+        if shift_pressed && (keycode == Key::A || physical_keycode == Key::A) {
+            if self.mouse_is_over_viewport() {
+                self.show_viewport_context_menu();
+            }
+            return;
+        }
+        if shift_pressed && (keycode == Key::D || physical_keycode == Key::D) {
+            if self.mouse_is_over_viewport() {
+                self.duplicate_selected_light();
+            }
+            return;
+        }
+        if keycode == Key::DELETE || physical_keycode == Key::DELETE {
+            if self.mouse_is_over_viewport() {
+                self.delete_selected_light();
+            }
+            return;
+        }
+        if keycode == Key::F || physical_keycode == Key::F {
+            if self.mouse_is_over_viewport() {
+                self.center_camera_on_selection();
+            }
+            return;
+        }
+        if keycode == Key::G || physical_keycode == Key::G {
+            if self.mouse_is_over_viewport() {
+                self.scn_gizmo.bind_mut().set_mode(GizmoMode::Translate);
+            }
+            return;
+        }
+        if keycode == Key::R || physical_keycode == Key::R {
+            if self.mouse_is_over_viewport() {
+                self.scn_gizmo.bind_mut().set_mode(GizmoMode::Rotate);
+            }
+            return;
+        }
+        if keycode != Key::ESCAPE && physical_keycode != Key::ESCAPE {
+            return;
+        }
+        if self.scn_gizmo.bind_mut().cancel_drag() {
+            return;
+        }
+        if self.mouse_is_over_viewport() {
+            self.deselect();
+        }
+    }
 }
 
 #[godot_api]
@@ -89,12 +249,716 @@ impl ChonkerEditor {
             godot_error!("{e}");
         }
     }
+
+    #[func]
+    fn on_file_menu_id_pressed(&mut self, id: i32) {
+        match id {
+            FILE_OPEN_ID => self.show_open_dialog(),
+            FILE_SAVE_AS_ID => self.show_save_dialog(),
+            FILE_CLOSE_ID => self.unload_chunk(),
+            FILE_QUIT_ID => self.quit_application(),
+            _ => {}
+        }
+    }
+
+    #[func]
+    fn on_open_file_selected(&mut self, path: GString) {
+        if let Err(error) = self.load_chunk(path.to_string()) {
+            godot_error!("{error}");
+        }
+    }
+
+    #[func]
+    fn on_save_file_selected(&mut self, path: GString) {
+        if let Err(error) = self.save_chunk(path.to_string()) {
+            godot_error!("{error}");
+        }
+    }
+
+    #[func]
+    fn on_viewport_context_menu_id_pressed(&mut self, id: i32) {
+        if id != VIEWPORT_ADD_LIGHT_ID {
+            return;
+        }
+        let Some(mut chunk) = self.edited_chunk.clone() else {
+            return;
+        };
+        let position = self.scn_camera.get_global_position();
+        let added = chunk.bind_mut().add_light(Sr2LightData::new(position));
+        let Some(index) = added else {
+            godot_warn!("Could not add light");
+            return;
+        };
+        self.inspect_light_from_viewport(index as u32);
+    }
+
+    #[func]
+    fn inspect_material(&mut self, index: u32) {
+        self.ui_inspector.bind_mut().clear_inspector();
+        let Some(chunk) = self.edited_chunk.clone() else {
+            return;
+        };
+        self.ui_inspector
+            .bind_mut()
+            .set_inspector(MaterialInspector::new(chunk, index as usize));
+    }
+
+    #[func]
+    fn inspect_object(&mut self, index: u32) {
+        self.inspect_object_impl(index, true);
+    }
+
+    fn inspect_object_from_viewport(&mut self, index: u32) {
+        self.inspect_object_impl(index, false);
+    }
+
+    fn inspect_object_impl(&mut self, index: u32, focus_camera: bool) {
+        self.ui_inspector.bind_mut().clear_inspector();
+        let Some(chunk) = self.edited_chunk.clone() else {
+            return;
+        };
+        let object = {
+            let chunk = chunk.bind();
+            chunk.objects.get(index as usize).cloned()
+        };
+        let Some(object) = object else {
+            godot_warn!("Invalid object index: {index}");
+            return;
+        };
+        let center = object.bind().focus_position();
+        self.select(SelectionTarget::Object(index as usize));
+        if focus_camera {
+            self.scn_camera.set_global_position(center);
+        }
+    }
+
+    #[func]
+    fn on_viewport_clicked(&mut self, position: Vector2) {
+        if self.scn_gizmo.bind().is_dragging() {
+            return;
+        }
+        let camera = self.scn_camera.bind().camera.clone();
+        if self.scn_gizmo.bind_mut().begin_drag(position, &camera) {
+            return;
+        }
+        match self.pick_target(position) {
+            Some(SelectionTarget::Object(index)) => self.inspect_object_from_viewport(index as u32),
+            Some(SelectionTarget::Light(index)) => self.inspect_light_from_viewport(index as u32),
+            None => {
+                self.set_hovered(None);
+                self.deselect();
+            }
+        }
+    }
+
+    #[func]
+    fn on_viewport_mouse_moved(&mut self, position: Vector2) {
+        let camera = self.scn_camera.bind().camera.clone();
+        let gizmo_hovered = {
+            let mut gizmo = self.scn_gizmo.bind_mut();
+            if gizmo.is_dragging() {
+                gizmo.drag_to(position, &camera);
+                return;
+            }
+            gizmo.update_hover(position, &camera)
+        };
+        self.set_hovered(if gizmo_hovered {
+            None
+        } else {
+            self.pick_target(position)
+        });
+    }
+
+    #[func]
+    fn on_viewport_mouse_released(&mut self, _position: Vector2) {
+        let Some(outcome) = self.scn_gizmo.bind_mut().finish_drag() else {
+            return;
+        };
+        match outcome {
+            GizmoDragResult::Translate {
+                original_position,
+                new_position,
+            } => {
+                if new_position.distance_to(original_position) <= f32::EPSILON {
+                    return;
+                }
+                let Some(SelectionTarget::Light(index)) = self.selected else {
+                    self.scn_gizmo
+                        .bind_mut()
+                        .restore_position(original_position);
+                    return;
+                };
+                let Some(mut chunk) = self.edited_chunk.clone() else {
+                    self.scn_gizmo
+                        .bind_mut()
+                        .restore_position(original_position);
+                    return;
+                };
+                if !chunk.bind_mut().move_light(index, new_position) {
+                    self.scn_gizmo
+                        .bind_mut()
+                        .restore_position(original_position);
+                    godot_warn!("Could not move light {index}");
+                    return;
+                }
+                self.refresh_light_inspector(index);
+            }
+            GizmoDragResult::Rotate {
+                original_data,
+                new_data,
+            } => {
+                let unchanged = new_data.rotation == original_data.rotation
+                    && new_data.unk_0x30 == original_data.unk_0x30
+                    && new_data.unk_0x34 == original_data.unk_0x34
+                    && new_data.unk_0x38 == original_data.unk_0x38;
+                if unchanged {
+                    return;
+                }
+                let Some(SelectionTarget::Light(index)) = self.selected else {
+                    self.scn_gizmo.bind_mut().restore_data(&original_data);
+                    return;
+                };
+                let Some(mut chunk) = self.edited_chunk.clone() else {
+                    self.scn_gizmo.bind_mut().restore_data(&original_data);
+                    return;
+                };
+                if !chunk.bind_mut().update_light_rotation(index, new_data) {
+                    self.scn_gizmo.bind_mut().restore_data(&original_data);
+                    godot_warn!("Could not rotate light {index}");
+                    return;
+                }
+                self.refresh_light_inspector(index);
+            }
+        }
+    }
+
+    #[func]
+    fn clear_hover(&mut self) {
+        self.scn_gizmo.bind_mut().clear_hover();
+        self.set_hovered(None);
+    }
+
+    #[func]
+    fn deselect(&mut self) {
+        self.scn_gizmo.bind_mut().cancel_drag();
+        if let Some(selected) = self.selected.take() {
+            self.set_target_selected(selected, false);
+        }
+        self.update_selection_bbox();
+        self.update_gizmo_target();
+        self.clear_browser_selection();
+        self.ui_inspector.bind_mut().clear_inspector();
+    }
+
+    fn duplicate_selected_light(&mut self) {
+        let Some(SelectionTarget::Light(index)) = self.selected else {
+            return;
+        };
+        let Some(mut chunk) = self.edited_chunk.clone() else {
+            return;
+        };
+        let Some(new_index) = chunk.bind_mut().duplicate_light(index) else {
+            godot_warn!("Could not duplicate light {index}");
+            return;
+        };
+        self.set_hovered(None);
+        self.inspect_light_from_viewport(new_index as u32);
+    }
+
+    #[func]
+    fn copy_light_params(&mut self) {
+        let Some(SelectionTarget::Light(index)) = self.selected else {
+            return;
+        };
+        let Some(chunk) = self.edited_chunk.clone() else {
+            return;
+        };
+        let Some(data) = chunk.bind().light_data(index) else {
+            return;
+        };
+        self.light_clipboard = Some(data);
+    }
+
+    #[func]
+    fn paste_light_params(&mut self) {
+        let Some(SelectionTarget::Light(index)) = self.selected else {
+            return;
+        };
+        let Some(source) = self.light_clipboard.clone() else {
+            return;
+        };
+        let Some(mut chunk) = self.edited_chunk.clone() else {
+            return;
+        };
+        if !chunk.bind_mut().paste_light_params(&source, index) {
+            godot_warn!("Could not paste light params onto light {index}");
+            return;
+        }
+        self.refresh_light_inspector(index);
+    }
+
+    fn delete_selected_light(&mut self) {
+        let Some(SelectionTarget::Light(index)) = self.selected else {
+            return;
+        };
+        let Some(mut chunk) = self.edited_chunk.clone() else {
+            return;
+        };
+        let valid = chunk.bind().lights.get(index).is_some();
+        if !valid {
+            return;
+        }
+
+        self.set_hovered(None);
+        self.deselect();
+        if !chunk.bind_mut().delete_light(index) {
+            godot_warn!("Could not delete light {index}");
+        }
+    }
+
+    #[func]
+    fn inspect_light(&mut self, index: u32) {
+        self.inspect_light_impl(index, true);
+    }
+
+    fn inspect_light_from_viewport(&mut self, index: u32) {
+        self.inspect_light_impl(index, false);
+    }
+
+    fn inspect_light_impl(&mut self, index: u32, focus_camera: bool) {
+        self.ui_inspector.bind_mut().clear_inspector();
+        let Some(chunk) = self.edited_chunk.clone() else {
+            return;
+        };
+        let light = {
+            let chunk = chunk.bind();
+            chunk.lights.get(index as usize).cloned()
+        };
+        let Some(light) = light else {
+            godot_warn!("Invalid light index: {index}");
+            return;
+        };
+        self.set_light_inspector(chunk.clone(), index as usize);
+        let center = light.bind().focus_position();
+        self.select(SelectionTarget::Light(index as usize));
+        if focus_camera {
+            self.scn_camera.set_global_position(center);
+        }
+    }
+
+    #[func]
+    fn on_light_parent_changed(&mut self, index: u32) {
+        self.update_selection_bbox();
+        self.refresh_light_inspector(index as usize);
+    }
+
+    #[func]
+    fn on_parent_selected(&mut self, index: u32) {
+        self.inspect_object(index);
+    }
 }
 
 impl ChonkerEditor {
+    fn center_camera_on_selection(&mut self) {
+        let Some(target) = self.selected else {
+            return;
+        };
+        let Some(chunk) = self.edited_chunk.clone() else {
+            return;
+        };
+        let center = {
+            let chunk = chunk.bind();
+            match target {
+                SelectionTarget::Object(index) => chunk
+                    .objects
+                    .get(index)
+                    .map(|object| object.bind().focus_position()),
+                SelectionTarget::Light(index) => chunk
+                    .lights
+                    .get(index)
+                    .map(|light| light.bind().focus_position()),
+            }
+        };
+        if let Some(center) = center {
+            self.scn_camera.set_global_position(center);
+        }
+    }
+
+    fn update_gizmo_target(&mut self) {
+        let target = match self.selected {
+            Some(SelectionTarget::Light(index)) => self.edited_chunk.clone().and_then(|chunk| {
+                let light = {
+                    let chunk = chunk.bind();
+                    chunk.lights.get(index).cloned()
+                };
+                light
+            }),
+            _ => None,
+        };
+        self.scn_gizmo.bind_mut().set_target(target);
+    }
+
+    fn refresh_light_inspector(&mut self, index: usize) {
+        let Some(chunk) = self.edited_chunk.clone() else {
+            return;
+        };
+        self.set_light_inspector(chunk, index);
+    }
+
+    fn set_light_inspector(&mut self, chunk: Gd<Chunk>, index: usize) {
+        let mut inspector = LightInspector::new(chunk, index);
+        inspector.connect(
+            "parent_changed",
+            &Callable::from_object_method(&self.to_gd(), "on_light_parent_changed"),
+        );
+        inspector.connect(
+            "parent_selected",
+            &Callable::from_object_method(&self.to_gd(), "on_parent_selected"),
+        );
+        self.ui_inspector.bind_mut().set_inspector(inspector);
+    }
+
+    fn mouse_is_over_viewport(&self) -> bool {
+        let Some(viewport) = self.base().get_viewport() else {
+            return false;
+        };
+        let mouse = viewport.get_mouse_position();
+        if !self.viewport_cont.is_visible_in_tree()
+            || !self.viewport_cont.get_global_rect().contains_point(mouse)
+        {
+            return false;
+        }
+
+        let children = self.viewport_ui.get_children();
+        for child in children.iter_shared() {
+            let Ok(control) = child.clone().try_cast::<Control>() else {
+                continue;
+            };
+            if control.is_visible_in_tree()
+                && control.get_mouse_filter() != MouseFilter::IGNORE
+                && control.get_global_rect().contains_point(mouse)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn show_viewport_context_menu(&mut self) {
+        if self.edited_chunk.is_none() {
+            return;
+        }
+        let Some(viewport) = self.base().get_viewport() else {
+            return;
+        };
+        let mouse = viewport.get_mouse_position();
+        let screen_position = viewport.get_screen_transform() * mouse;
+        let mut menu = self.viewport_context_menu.clone();
+        menu.set_position(Vector2i::new(
+            screen_position.x as i32,
+            screen_position.y as i32,
+        ));
+        menu.popup();
+    }
+
+    fn clear_browser_selection(&self) {
+        if let Some(mut browser) = self.object_browser.clone() {
+            browser.bind_mut().clear_selection();
+        }
+        if let Some(mut browser) = self.light_browser.clone() {
+            browser.bind_mut().clear_selection();
+        }
+    }
+
+    fn selection_bbox_target(&self) -> Option<usize> {
+        match self.selected {
+            Some(SelectionTarget::Object(index)) => Some(index),
+            Some(SelectionTarget::Light(index)) => {
+                let chunk = self.edited_chunk.clone()?;
+                let parent = {
+                    let chunk = chunk.bind();
+                    chunk
+                        .lights
+                        .get(index)
+                        .map(|light| light.bind().parent_object_idx())
+                }?;
+                let index = usize::try_from(parent).ok()?;
+                if chunk.bind().objects.get(index).is_some() {
+                    Some(index)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+
+    fn object_at(&self, index: usize) -> Option<Gd<Sr2Object>> {
+        let chunk = self.edited_chunk.clone()?;
+        let object = {
+            let chunk = chunk.bind();
+            chunk.objects.get(index).cloned()
+        };
+        object
+    }
+
+    fn update_selection_bbox(&mut self) {
+        let target = self.selection_bbox_target();
+        if self.bbox_object == target {
+            return;
+        }
+        if let Some(index) = self.bbox_object.take() {
+            if let Some(mut object) = self.object_at(index) {
+                object.bind_mut().set_bbox_selected(false);
+            }
+        }
+        if let Some(index) = target {
+            if let Some(mut object) = self.object_at(index) {
+                object.bind_mut().set_bbox_selected(true);
+                self.bbox_object = Some(index);
+            }
+        }
+    }
+
+    fn select(&mut self, target: SelectionTarget) {
+        self.scn_gizmo.bind_mut().cancel_drag();
+        if self.selected == Some(target) {
+            self.sync_browser_selection(target);
+            self.update_gizmo_target();
+            self.update_selection_bbox();
+            return;
+        }
+        if let Some(previous) = self.selected.take() {
+            self.set_target_selected(previous, false);
+        }
+        self.set_target_selected(target, true);
+        self.selected = Some(target);
+        self.sync_browser_selection(target);
+        self.update_gizmo_target();
+        self.update_selection_bbox();
+    }
+
+    fn set_hovered(&mut self, target: Option<SelectionTarget>) {
+        if self.hovered == target {
+            self.update_hovered_label();
+            return;
+        }
+        if let Some(previous) = self.hovered.take() {
+            self.set_target_hovered(previous, false);
+        }
+        if let Some(target) = target {
+            self.set_target_hovered(target, true);
+            self.hovered = Some(target);
+        }
+        self.update_hovered_label();
+    }
+
+    fn update_hovered_label(&self) {
+        let name = self.hovered.and_then(|target| {
+            let chunk = self.edited_chunk.clone()?;
+            let chunk = chunk.bind();
+            match target {
+                SelectionTarget::Object(index) => chunk.objects.get(index).map(|object| {
+                    let object = object.bind();
+                    let name = object.name();
+                    if name.is_empty() {
+                        format!("Object {index}")
+                    } else {
+                        name.to_string()
+                    }
+                }),
+                SelectionTarget::Light(index) => chunk.lights.get(index).map(|light| {
+                    let light = light.bind();
+                    let name = light.name();
+                    if name.is_empty() {
+                        format!("Light {index}")
+                    } else {
+                        name.to_string()
+                    }
+                }),
+            }
+        });
+        let mut label = self.hovered_label.clone();
+        if let Some(name) = name {
+            label.set_text(name.as_str());
+            label.set_visible(true);
+        } else {
+            label.set_text("");
+            label.set_visible(false);
+        }
+    }
+
+    fn set_target_selected(&self, target: SelectionTarget, selected: bool) {
+        let Some(chunk) = self.edited_chunk.clone() else {
+            return;
+        };
+        match target {
+            SelectionTarget::Object(index) => {
+                let object = {
+                    let chunk = chunk.bind();
+                    chunk.objects.get(index).cloned()
+                };
+                if let Some(mut object) = object {
+                    object.bind_mut().set_selected(selected);
+                }
+            }
+            SelectionTarget::Light(index) => {
+                let light = {
+                    let chunk = chunk.bind();
+                    chunk.lights.get(index).cloned()
+                };
+                if let Some(mut light) = light {
+                    light.bind_mut().set_selected(selected);
+                }
+            }
+        }
+    }
+
+    fn set_target_hovered(&self, target: SelectionTarget, hovered: bool) {
+        let Some(chunk) = self.edited_chunk.clone() else {
+            return;
+        };
+        match target {
+            SelectionTarget::Object(index) => {
+                let object = {
+                    let chunk = chunk.bind();
+                    chunk.objects.get(index).cloned()
+                };
+                if let Some(mut object) = object {
+                    object.bind_mut().set_hovered(hovered);
+                }
+            }
+            SelectionTarget::Light(index) => {
+                let light = {
+                    let chunk = chunk.bind();
+                    chunk.lights.get(index).cloned()
+                };
+                if let Some(mut light) = light {
+                    light.bind_mut().set_hovered(hovered);
+                }
+            }
+        }
+    }
+
+    fn sync_browser_selection(&self, target: SelectionTarget) {
+        let tab = match target {
+            SelectionTarget::Object(_) => BrowserTab::Objects,
+            SelectionTarget::Light(_) => BrowserTab::Lights,
+        };
+        let mut ui_browser = self.ui_browser.clone();
+        ui_browser.bind_mut().show_tab(tab);
+        if let Some(mut browser) = self.object_browser.clone() {
+            match target {
+                SelectionTarget::Object(index) => browser.bind_mut().select(index),
+                SelectionTarget::Light(_) => browser.bind_mut().clear_selection(),
+            }
+        }
+        if let Some(mut browser) = self.light_browser.clone() {
+            match target {
+                SelectionTarget::Object(_) => browser.bind_mut().clear_selection(),
+                SelectionTarget::Light(index) => browser.bind_mut().select(index),
+            }
+        }
+    }
+
+    fn pick_target(&self, position: Vector2) -> Option<SelectionTarget> {
+        let chunk = self.edited_chunk.clone()?;
+        let camera = self.scn_camera.bind().camera.clone();
+        let cull_mask = camera.get_cull_mask();
+
+        let from = camera.project_ray_origin(position);
+        let to = from + camera.project_ray_normal(position) * camera.get_far();
+
+        let world = camera.get_world_3d()?;
+        let mut space = world.get_direct_space_state()?;
+        let mut query = PhysicsRayQueryParameters3D::new_gd();
+        query.set_from(from);
+        query.set_to(to);
+        let mut pick_mask = OBJECT_PICK_COLLISION_LAYER | LIGHT_PICK_COLLISION_LAYER;
+        if !camera.get_cull_mask_value(RenderLayer::Common as i32)
+            && !camera.get_cull_mask_value(RenderLayer::Unknown as i32)
+        {
+            pick_mask &= !OBJECT_PICK_COLLISION_LAYER;
+        }
+        if !camera.get_cull_mask_value(RenderLayer::Lights as i32) {
+            pick_mask &= !LIGHT_PICK_COLLISION_LAYER;
+        }
+        if pick_mask == 0 {
+            return None;
+        }
+        query.set_collision_mask(pick_mask);
+        query.set_collide_with_areas(false);
+        query.set_collide_with_bodies(true);
+
+        let result = space.intersect_ray(&query);
+        if result.is_empty() {
+            return None;
+        }
+        let collider = result
+            .get(&Variant::from("collider"))?
+            .try_to::<Gd<Node>>()
+            .ok()?;
+
+        let mut node = Some(collider);
+        while let Some(current) = node {
+            if let Ok(object) = current.clone().try_cast::<Sr2Object>() {
+                if !Self::object_is_visible(&object, cull_mask) {
+                    return None;
+                }
+                let id = object.instance_id();
+                let index = {
+                    let chunk = chunk.bind();
+                    chunk
+                        .objects
+                        .iter()
+                        .position(|candidate| candidate.instance_id() == id)
+                };
+                return index.map(SelectionTarget::Object);
+            }
+            if let Ok(light) = current.clone().try_cast::<Sr2Light>() {
+                let id = light.instance_id();
+                let index = {
+                    let chunk = chunk.bind();
+                    chunk
+                        .lights
+                        .iter()
+                        .position(|candidate| candidate.instance_id() == id)
+                };
+                return index.map(SelectionTarget::Light);
+            }
+            node = current.get_parent();
+        }
+        None
+    }
+
+    fn object_is_visible(object: &Gd<Sr2Object>, cull_mask: u32) -> bool {
+        let mesh = object.bind().mesh_instance();
+        let mesh = mesh.bind();
+        [mesh.submeshinst_a.clone(), mesh.submeshinst_b.clone()]
+            .into_iter()
+            .flatten()
+            .any(|instance| instance.get_layer_mask() & cull_mask != 0)
+    }
+
     fn setup_scene(&mut self) {
         let mut scn_camera = self.scn_camera.clone();
+        scn_camera
+            .bind_mut()
+            .camera
+            .set_cull_mask(RenderLayer::DEFAULT_MASK);
         scn_camera.set_name("scn_camera");
+        scn_camera.connect(
+            "viewport_clicked",
+            &Callable::from_object_method(&self.to_gd(), "on_viewport_clicked"),
+        );
+        scn_camera.connect(
+            "viewport_mouse_moved",
+            &Callable::from_object_method(&self.to_gd(), "on_viewport_mouse_moved"),
+        );
+        scn_camera.connect(
+            "viewport_mouse_released",
+            &Callable::from_object_method(&self.to_gd(), "on_viewport_mouse_released"),
+        );
 
         let mut scn_grid = self.scn_grid.clone();
         scn_grid.bind_mut().follow_target = Some(scn_camera.clone().upcast());
@@ -103,21 +967,96 @@ impl ChonkerEditor {
         let mut scn_axis = self.scn_axis.clone();
         scn_axis.set_name("scn_axis");
 
+        let mut scn_gizmo = self.scn_gizmo.clone();
+        scn_gizmo
+            .bind_mut()
+            .set_camera(scn_camera.bind().camera.clone());
+        scn_gizmo.set_name("scn_gizmo");
+
         let mut viewport = self.viewport.clone();
         viewport.add_child(&scn_camera);
         viewport.add_child(&scn_grid);
         viewport.add_child(&scn_axis);
+        viewport.add_child(&scn_gizmo);
         viewport.set_name("viewport");
     }
 
     fn setup_ui(&mut self) {
+        let mut ui_root = VBoxContainer::new_alloc();
+        ui_root.set_name("ui_root");
+        ui_root.set_anchors_preset(LayoutPreset::FULL_RECT);
+        ui_root.set_mouse_filter(MouseFilter::IGNORE);
+
+        let mut toolbar = PanelContainer::new_alloc();
+        toolbar.set_name("top_toolbar");
+        toolbar.set_h_size_flags(SizeFlags::EXPAND_FILL);
+        toolbar.set_custom_minimum_size(Vector2::new(0.0, 32.0));
+        let stylebox: Gd<StyleBox> = load("res://assets/ui/theme/stylebox_browser.tres");
+        toolbar.add_theme_stylebox_override("panel", &stylebox);
+
+        let mut toolbar_contents = HBoxContainer::new_alloc();
+        toolbar_contents.set_name("toolbar_contents");
+        toolbar_contents.add_theme_constant_override("separation", 4);
+
+        let mut file_menu = self.file_menu.clone();
+        file_menu.set_name("file_menu");
+        file_menu.set_text("File");
+        file_menu.set_switch_on_hover(true);
+        let Some(mut popup) = file_menu.get_popup() else {
+            godot_error!("File menu popup is missing");
+            return;
+        };
+        popup.set_name("file_popup");
+        popup.add_item_ex("Open...").id(FILE_OPEN_ID).done();
+        popup.set_item_shortcut(OPEN_ITEM_INDEX, &file_shortcut(Key::O, false));
+        popup.add_item_ex("Save As...").id(FILE_SAVE_AS_ID).done();
+        popup.set_item_shortcut(SAVE_AS_ITEM_INDEX, &file_shortcut(Key::S, true));
+        popup.add_item_ex("Close").id(FILE_CLOSE_ID).done();
+        popup.set_item_shortcut(CLOSE_ITEM_INDEX, &file_shortcut(Key::W, false));
+        popup.add_item_ex("Quit").id(FILE_QUIT_ID).done();
+        popup.set_item_shortcut(QUIT_ITEM_INDEX, &file_shortcut(Key::Q, false));
+        popup.connect(
+            "id_pressed",
+            &Callable::from_object_method(&self.to_gd(), "on_file_menu_id_pressed"),
+        );
+
+        let mut add_light_menu = self.add_light_menu.clone();
+        add_light_menu.set_name("add_light_menu");
+        add_light_menu.set_text("Add");
+        add_light_menu.set_switch_on_hover(true);
+        let Some(mut add_popup) = add_light_menu.get_popup() else {
+            godot_error!("Add light menu popup is missing");
+            return;
+        };
+        add_popup.set_name("add_light_popup");
+        add_popup
+            .add_item_ex("Add light")
+            .id(VIEWPORT_ADD_LIGHT_ID)
+            .done();
+        add_popup.connect(
+            "id_pressed",
+            &Callable::from_object_method(&self.to_gd(), "on_viewport_context_menu_id_pressed"),
+        );
+
+        toolbar_contents.add_child(&file_menu);
+        toolbar_contents.add_child(&add_light_menu);
+        toolbar.add_child(&toolbar_contents);
+        ui_root.add_child(&toolbar);
+
         let mut ui_browser = self.ui_browser.clone();
         ui_browser.set_name("ui_browser");
+
+        let mut ui_inspector = self.ui_inspector.clone();
+        ui_inspector.set_name("ui_inspector");
 
         let mut viewport_cont = self.viewport_cont.clone();
         viewport_cont.add_child(&self.viewport);
         viewport_cont.set_stretch(true);
         viewport_cont.set_name("viewport_cont");
+        viewport_cont.connect(
+            "mouse_exited",
+            &Callable::from_object_method(&self.to_gd(), "clear_hover"),
+        );
 
         let mut viewport_ui = self.viewport_ui.clone();
         viewport_ui.set_name("viewport_ui");
@@ -131,45 +1070,219 @@ impl ChonkerEditor {
         let mut ui_hbox = self.ui_hbox.clone();
         ui_hbox.add_child(&ui_browser);
         ui_hbox.add_child(&viewport_margin);
+        ui_hbox.add_child(&ui_inspector);
         ui_hbox.add_theme_constant_override("separation", 0);
         ui_hbox.set_mouse_filter(MouseFilter::IGNORE);
-        ui_hbox.set_anchors_preset(LayoutPreset::FULL_RECT);
+        ui_hbox.set_h_size_flags(SizeFlags::EXPAND_FILL);
+        ui_hbox.set_v_size_flags(SizeFlags::EXPAND_FILL);
         ui_hbox.set_name("ui_hbox");
+        ui_root.add_child(&ui_hbox);
 
-        self.base_mut().add_child(&ui_hbox);
+        self.base_mut().add_child(&ui_root);
+        self.setup_file_dialogs();
+        self.update_file_menu();
+    }
+
+    fn setup_file_dialogs(&mut self) {
+        let mut open_dialog = self.open_dialog.clone();
+        open_dialog.set_name("open_file_dialog");
+        open_dialog.set_title("Open SR2 chunk");
+        open_dialog.set_access(Access::FILESYSTEM);
+        open_dialog.set_file_mode(FileMode::OPEN_FILE);
+        open_dialog.set_use_native_dialog(false);
+        open_dialog
+            .add_filter_ex("*.chunk_pc")
+            .description("SR2 chunk")
+            .done();
+        open_dialog.connect(
+            "file_selected",
+            &Callable::from_object_method(&self.to_gd(), "on_open_file_selected"),
+        );
+        self.base_mut().add_child(&open_dialog);
+
+        let mut save_dialog = self.save_dialog.clone();
+        save_dialog.set_name("save_file_dialog");
+        save_dialog.set_title("Save SR2 chunk as");
+        save_dialog.set_access(Access::FILESYSTEM);
+        save_dialog.set_file_mode(FileMode::SAVE_FILE);
+        save_dialog.set_use_native_dialog(false);
+        save_dialog
+            .add_filter_ex("*.chunk_pc")
+            .description("SR2 chunk")
+            .done();
+        save_dialog.connect(
+            "file_selected",
+            &Callable::from_object_method(&self.to_gd(), "on_save_file_selected"),
+        );
+        self.base_mut().add_child(&save_dialog);
     }
 
     fn setup_viewport_ui(&mut self) {
+        let mut viewport_visibility_panel = ViewportVisibilityPanel::new(self.scn_camera.clone());
+        viewport_visibility_panel.set_name("viewport_visibility_panel");
+
         let mut viewport_camera_panel = ViewportCameraPanel::new(self.scn_camera.clone());
         viewport_camera_panel.set_name("viewport_camera_panel");
 
-        let mut viewport = self.viewport_ui.bind_mut();
-        viewport.add_ui_panel(&viewport_camera_panel.upcast());
+        let mut spacer = Control::new_alloc();
+        spacer.set_name("viewport_ui_spacer");
+        spacer.set_h_size_flags(SizeFlags::EXPAND_FILL);
+        spacer.set_v_size_flags(SizeFlags::EXPAND_FILL);
+        spacer.set_mouse_filter(MouseFilter::IGNORE);
+
+        let mut hovered_label = self.hovered_label.clone();
+        hovered_label.set_name("hovered_name");
+        hovered_label.set_mouse_filter(MouseFilter::IGNORE);
+        hovered_label.set_h_size_flags(SizeFlags::SHRINK_END);
+        hovered_label.set_v_size_flags(SizeFlags::SHRINK_END);
+        hovered_label.add_theme_font_size_override("font_size", 14);
+        hovered_label.set_visible(false);
+        let hovered_label_control: Gd<Control> = hovered_label.clone().upcast();
+
+        {
+            let mut viewport = self.viewport_ui.bind_mut();
+            viewport.add_ui_panel(&viewport_visibility_panel.upcast());
+            viewport.add_ui_panel(&viewport_camera_panel.upcast());
+            viewport.add_ui_panel(&spacer);
+            viewport.add_ui_panel(&hovered_label_control);
+        }
+
+        let mut context_menu = self.viewport_context_menu.clone();
+        context_menu.set_name("viewport_context_menu");
+        context_menu
+            .add_item_ex("Add light")
+            .id(VIEWPORT_ADD_LIGHT_ID)
+            .done();
+        context_menu.connect(
+            "id_pressed",
+            &Callable::from_object_method(&self.to_gd(), "on_viewport_context_menu_id_pressed"),
+        );
+        self.base_mut().add_child(&context_menu);
     }
 
     pub fn edited_chunk(&self) -> Option<Gd<Chunk>> {
         self.edited_chunk.clone()
     }
 
+    fn update_file_menu(&mut self) {
+        let menu = self.file_menu.clone();
+        let Some(mut popup) = menu.get_popup() else {
+            return;
+        };
+        popup.set_item_disabled(SAVE_AS_ITEM_INDEX, self.edited_chunk.is_none());
+        popup.set_item_disabled(CLOSE_ITEM_INDEX, self.edited_chunk.is_none());
+
+        let add_menu = self.add_light_menu.clone();
+        if let Some(mut popup) = add_menu.get_popup() {
+            popup.set_item_disabled(VIEWPORT_ADD_LIGHT_ID, self.edited_chunk.is_none());
+        }
+    }
+
+    fn quit_application(&self) {
+        if let Some(mut tree) = self.base().get_tree_or_null() {
+            tree.quit();
+        }
+    }
+
+    fn show_open_dialog(&mut self) {
+        let mut dialog = self.open_dialog.clone();
+        if let Some(path) = &self.edited_chunk_path {
+            let current_path = path.to_string_lossy().to_string();
+            dialog.set_current_path(current_path.as_str());
+        }
+        dialog.popup_centered();
+    }
+
+    fn show_save_dialog(&mut self) {
+        if self.edited_chunk.is_none() {
+            godot_warn!("Open a chunk before using Save As");
+            return;
+        }
+        let mut dialog = self.save_dialog.clone();
+        if let Some(path) = &self.edited_chunk_path {
+            let current_path = path.to_string_lossy().to_string();
+            dialog.set_current_path(current_path.as_str());
+        } else {
+            dialog.set_current_file("chunk.chunk_pc");
+        }
+        dialog.popup_centered();
+    }
+
+    fn save_chunk(&mut self, filepath: String) -> Result<(), v_types::VolitionError> {
+        let Some(chunk) = self.edited_chunk.clone() else {
+            return Err(v_types::VolitionError::UnexpectedValue {
+                desc: "No chunk is open",
+                got: 0,
+            });
+        };
+        let path = PathBuf::from(filepath);
+        chunk.bind().save(path.clone())?;
+        self.edited_chunk_path = Some(path);
+        self.update_file_menu();
+        Ok(())
+    }
+
     fn unload_chunk(&mut self) {
+        let mut context_menu = self.viewport_context_menu.clone();
+        context_menu.hide();
+        self.scn_gizmo.bind_mut().cancel_drag();
+        self.scn_gizmo.bind_mut().set_target(None);
+        self.ui_browser.bind_mut().clear_browser();
+        self.object_browser = None;
+        self.light_browser = None;
+        self.ui_inspector.bind_mut().clear_inspector();
+        if let Some(hovered) = self.hovered.take() {
+            self.set_target_hovered(hovered, false);
+        }
+        self.update_hovered_label();
+        if let Some(selected) = self.selected.take() {
+            self.set_target_selected(selected, false);
+        }
+        self.update_selection_bbox();
+
         if let Some(old_chunk) = &mut self.edited_chunk {
             old_chunk.queue_free();
             self.edited_chunk = None;
         }
-
-        self.ui_browser.bind_mut().clear_chunk();
+        self.edited_chunk_path = None;
+        self.update_file_menu();
     }
 
-    fn load_chunk(&mut self, filepath: String) -> Result<(), sr2::Sr2TypeError> {
+    fn load_chunk(&mut self, filepath: String) -> Result<(), v_types::VolitionError> {
+        let chunk = Chunk::new(&filepath)?;
         self.unload_chunk();
-
-        let mut reader = BufReader::new(File::open(filepath)?);
-        let chunk = Chunk::new(&mut reader)?;
 
         self.viewport.add_child(&chunk);
 
-        self.ui_browser.bind_mut().set_chunk(chunk.clone());
+        let mut mat_browser = MaterialBrowser::new(chunk.clone());
+        mat_browser.connect(
+            "selected",
+            &Callable::from_object_method(&self.to_gd(), "inspect_material"),
+        );
+        let mut object_browser = ObjectBrowser::new(chunk.clone());
+        object_browser.connect(
+            "selected",
+            &Callable::from_object_method(&self.to_gd(), "inspect_object"),
+        );
+        let mut light_browser = LightBrowser::new(chunk.clone());
+        light_browser.connect(
+            "selected",
+            &Callable::from_object_method(&self.to_gd(), "inspect_light"),
+        );
+        self.object_browser = Some(object_browser.clone());
+        self.light_browser = Some(light_browser.clone());
+        {
+            let mut ui_browser = self.ui_browser.bind_mut();
+            ui_browser.set_browser(BrowserTab::Materials, mat_browser);
+            ui_browser.set_browser(BrowserTab::Objects, object_browser);
+            ui_browser.set_browser(BrowserTab::Lights, light_browser);
+        }
+        let center = chunk.bind().bounds_center();
         self.edited_chunk = Some(chunk);
+        self.edited_chunk_path = Some(PathBuf::from(&filepath));
+
+        self.scn_camera.set_global_position(center);
+        self.update_file_menu();
 
         Ok(())
     }

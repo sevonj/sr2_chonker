@@ -1,4 +1,4 @@
-[gd_resource type="StyleBoxFlat" format=2]
+[gd_resource type="StyleBoxFlat" format=3 uid="uid://pt5mao8je0ct"]
 
 [resource]
-bg_color = Color( 0.513726, 0.721569, 0.858824, 1 )
+bg_color = Color(0.513726, 0.721569, 0.858824, 1)

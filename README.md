@@ -1,42 +1,64 @@
 # SR2 Chonker
+
 Saints Row 2 city map editor  
-Restart from scratch
+Map editor built in Godot game engine. Not particularly useful in its current state.
 
+## Supported:
+- World objects: View (brokenly)
+- World collision: View (barely and very brokenly)
+- World lights: View/Edit/Add/Remove
 
-## Repository Contents
+![image](https://github.com/user-attachments/assets/fd5d3db6-71ce-471d-a597-8d7654ac050b)
 
-- **SR2 Chonker**  
-    Map editor built in Godot game engine. Not particularly useful in its current state.
+## Quick guide
 
-- **SR2 Types**  
-    Rust library for SR2 types, reverse-engineered from game assets. Completely separate of Godot or Chonker, and therefore potentially useful for other tools as well. Note that things may and will be renamed and moved around as more gets figured out.
+This tool supports the PC version of the game.
 
-- **Misc. developent tools**
-    - [./types_validator](./types_validator) - A development tool for testing if sr2_types  behaves correctly
-    - [./chunk_mangler](./chunk_mangler) - A research tool for finding the purpose of different fields in chunk files.
+Tips:
 
+- You can just drop a `chunk_pc` file into the window to open it.
+- Controls loosely follow Blender
+
+Controls:
+
+- Rotate camera: MMB drag
+- Move camera: Shift+MMB drag
+- Focus on selection: F
+- Move selection: G
+- Rotate selection: R
+- Add: Shift+A
+- Duplicate: Shift+D
+- Copy selected light values: Ctrl+C
+- Paste selected light values: Ctrl+V
 
 ## Development
 
+If someone really wants to bother, contributions are welcome.
+
+### AI Disclosure and Policy
+
+Since 2026, the project contains AI-generated code.
+
+Contributions require disclosure and competent human oversight.
 
 ### Directories
 
 - [./project](./project) - Editor project directory
 - [./libgodotsr2](./libgodotsr2) - Editor source code (a Rust [GDExtension](https://docs.godotengine.org/en/stable/tutorials/scripting/gdextension/what_is_gdextension.html))
 
-
 ### Building
 
-**Requirements:**  
-- [Godot 4.3](https://godotengine.org/)
+**Requirements:**
+
+- [Godot 4.8](https://godotengine.org/)
 - [Rust programming language](https://www.rust-lang.org/)
 
-**Steps:**  
-1. Build the Rust source.
-    - Run `cargo build` in project/libgodorsr2
-    - Use `--release` flag to make it release build.
-2. Export godot project like normal or run it in the editor.
+**Steps:**
 
+1. Build the Rust source.
+   - Run `cargo build` in project/libgodorsr2
+   - Use `--release` flag to make it release build.
+2. Export godot project like normal or run it in the editor.
 
 <sub><sup>(Volition pls share documentation)</sup></sub>  
 <sub><sup>(rip)</sup></sub>

@@ -1,6 +1,6 @@
-[gd_resource type="ShaderMaterial" load_steps=2 format=3 uid="uid://dyey4td4gwb7u"]
+[gd_resource type="ShaderMaterial" format=3 uid="uid://dyey4td4gwb7u"]
 
-[ext_resource type="Shader" path="res://assets/materials/shad_floorgrid.gdshader" id="1_st5vg"]
+[ext_resource type="Shader" uid="uid://bi0ls2folyvwn" path="res://assets/materials/shad_floorgrid.gdshader" id="1_st5vg"]
 
 [resource]
 render_priority = 0

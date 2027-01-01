@@ -9,5 +9,5 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-sr2 = { package = "sr2_types", path = "../sr2_types/" }
-godot = "0.2.3"
+v_types = { git = "https://github.com/sevonj/v_utils.git", rev = "d10fbbaa764307ae3ea27fda25e9bd2d05c8979c" }
+godot = "0.5.6"

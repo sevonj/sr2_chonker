@@ -1,0 +1,9 @@
+[gd_resource type="ShaderMaterial" format=3 uid="uid://b0n3bti1mm2hs"]
+
+[ext_resource type="Shader" uid="uid://wsooyqqmkvn8" path="res://assets/materials/shad_wireframe_opaque.gdshader" id="1_k5hko"]
+
+[resource]
+render_priority = 0
+shader = ExtResource("1_k5hko")
+shader_parameter/modelColor = Color(0.6666667, 0.6666667, 0.6666667, 1)
+shader_parameter/wireframeColor = Color(1, 0.49803922, 0, 1)
