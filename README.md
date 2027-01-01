@@ -37,7 +37,7 @@ If someone really wants to bother, contributions are welcome.
 
 ### AI Disclosure and Policy
 
-Since 2026, the project contains AI-generated code.
+Since 2026, the project contains a large amount of AI-generated code.
 
 Contributions require disclosure and competent human oversight.
 
